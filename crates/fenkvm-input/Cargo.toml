@@ -1,0 +1,10 @@
+[package]
+name = "fenkvm-input"
+version = "0.1.0"
+edition = "2021"
+description = "Raw evdev capture and uinput recreation for fenkvm"
+license = "MIT"
+
+[dependencies]
+fenkvm-proto = { path = "../fenkvm-proto" }
+libc = "0.2"

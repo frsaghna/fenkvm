@@ -1,0 +1,10 @@
+[package]
+name = "fenkvm"
+version = "0.1.0"
+edition = "2021"
+description = "LAN KVM that feels native"
+license = "MIT"
+
+[dependencies]
+fenkvm-proto = { path = "../fenkvm-proto" }
+fenkvm-input = { path = "../fenkvm-input" }

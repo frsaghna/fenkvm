@@ -1,0 +1,126 @@
+use fenkvm_input::{find_keyboard, find_trackpad, list_devices, Grabbed, Virtual};
+use fenkvm_proto::{Event, KEYBOARD_PORT, TRACKPAD_PORT};
+use std::net::UdpSocket;
+
+fn usage() -> ! {
+    eprintln!("fenkvm — LAN KVM that feels native\n\n\
+        fenkvm devices                 list input devices\n\
+        fenkvm host                    receive trackpad+keyboard (run on PC)\n\
+        fenkvm client <host-ip>        send trackpad+keyboard (run on laptop)\n\
+        both Shift keys releases the client");
+    std::process::exit(2);
+}
+
+fn host() -> std::io::Result<()> {
+    let mut trackpad = Virtual::trackpad("fenkvm trackpad", 3520, 1945, 31)?;
+    let mut keyboard = Virtual::keyboard("fenkvm keyboard")?;
+    let tp_sock = UdpSocket::bind(("0.0.0.0", TRACKPAD_PORT))?;
+    let kb_sock = UdpSocket::bind(("0.0.0.0", KEYBOARD_PORT))?;
+    kb_sock.set_nonblocking(true)?;
+    println!("fenkvm host listening (trackpad {TRACKPAD_PORT}, keyboard {KEYBOARD_PORT})");
+    let mut buf = [0u8; 65536];
+    loop {
+        if let Ok((n, _)) = kb_sock.recv_from(&mut buf) {
+            keyboard.write_events(Event::decode_batch(&buf[..n]))?;
+        }
+        tp_sock.set_read_timeout(Some(std::time::Duration::from_millis(2)))?;
+        if let Ok((n, _)) = tp_sock.recv_from(&mut buf) {
+            trackpad.write_events(Event::decode_batch(&buf[..n]))?;
+        }
+    }
+}
+
+fn client(host: &str) -> std::io::Result<()> {
+    let tp = find_trackpad()?;
+    let kb = find_keyboard()?;
+    println!("trackpad: {} ({})", tp.name, tp.path);
+    println!("keyboard: {} ({})", kb.name, kb.path);
+    // Let the launching Enter key release first, else the compositor
+    // key-repeat timer keeps firing Enter into the local terminal
+    // because it never sees the release (we grabbed it).
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let mut tp_dev = Grabbed::open(&tp.path)?;
+    let mut kb_dev = Grabbed::open(&kb.path)?;
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    println!("grabbed both; both Shift keys = release");
+    let tp_sock = sock.try_clone()?;
+    let tp_host = host.to_string();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 24 * 64];
+        let mut events = Vec::new();
+        let mut wire = Vec::new();
+        while tp_dev.read_frame(&mut buf, &mut events).is_ok() {
+            Event::encode_batch(&events, &mut wire);
+            let _ = tp_sock.send_to(&wire, (tp_host.as_str(), TRACKPAD_PORT));
+        }
+    });
+    let mut buf = [0u8; 24 * 64];
+    let mut events = Vec::new();
+    let mut wire = Vec::new();
+    let mut shifts = std::collections::HashSet::new();
+    // Swallow the Enter that launched us until it is released or
+    // another key is pressed. read_frame blocks, so a time window
+    // does not work: repeats arrive whenever the key repeats.
+    let mut swallow_enter = true;
+    loop {
+        kb_dev.read_frame(&mut buf, &mut events)?;
+        if swallow_enter {
+            let enter_up = events.iter().any(|e| e.typ == 1 && e.code == 28 && e.value == 0);
+            let other_key = events.iter().any(|e| e.typ == 1 && e.code != 28 && e.value == 1);
+            events.retain(|e| !(e.typ == 1 && e.code == 28));
+            if enter_up || other_key { swallow_enter = false; }
+            if events.iter().all(|e| e.typ == 0) { continue; }
+        }
+        for e in &events {
+            if e.typ == 1 && (e.code == 42 || e.code == 54) {
+                if e.value != 0 { shifts.insert(e.code); } else { shifts.remove(&e.code); }
+            }
+        }
+        if shifts.len() == 2 {
+            // All keys up on host so nothing sticks (Enter spam),
+            // then reset local trackpad in Hyprland (libinput state).
+            let ups: Vec<Event> = (0..0x300u16)
+                .map(|code| Event { typ: 1, code, value: 0 }).collect();
+            Event::encode_batch(&ups, &mut wire);
+            let _ = sock.send_to(&wire, (host, KEYBOARD_PORT));
+            println!("release combo; ungrabbing");
+            // libinput keeps stuck finger state after ungrab. Toggle
+            // must happen AFTER this process exits and releases the
+            // grab, so spawn a detached helper that waits, then toggles.
+            let dev = tp.name.to_lowercase().replace(' ', "-").replace(':', "-");
+            let script = format!(
+                "sleep 0.7; export XDG_RUNTIME_DIR=/run/user/1000; \
+                 export HYPRLAND_INSTANCE_SIGNATURE=$(ls /run/user/1000/hypr | head -1); \
+                 hyprctl eval 'hl.device({{name=\"{dev}\", enabled=false}})' >/dev/null; \
+                 sleep 0.4; \
+                 hyprctl eval 'hl.device({{name=\"{dev}\", enabled=true}})' >/dev/null");
+            let _ = std::process::Command::new("setsid")
+                .args(["bash", "-c", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            std::process::exit(0);
+        }
+        Event::encode_batch(&events, &mut wire);
+        sock.send_to(&wire, (host, KEYBOARD_PORT))?;
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let result = match args.get(1).map(String::as_str) {
+        Some("devices") => list_devices().map(|ds| {
+            for d in ds { println!("{}  {}", d.path, d.name); }
+        }),
+        Some("host") => host(),
+        Some("client") => match args.get(2) {
+            Some(h) => client(h),
+            None => usage(),
+        },
+        _ => usage(),
+    };
+    if let Err(e) = result {
+        eprintln!("fenkvm: {e}");
+        std::process::exit(1);
+    }
+}

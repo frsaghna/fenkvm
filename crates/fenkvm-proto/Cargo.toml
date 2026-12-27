@@ -1,0 +1,6 @@
+[package]
+name = "fenkvm-proto"
+version = "0.1.0"
+edition = "2021"
+description = "Wire protocol for fenkvm raw input streaming"
+license = "MIT"
