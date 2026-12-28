@@ -154,10 +154,9 @@ fn video_host(addr: &str) -> std::io::Result<()> {
 }
 
 fn video_client() -> std::io::Result<()> {
-    use openh264::decoder::Decoder;
-    use openh264::formats::YUVSource;
-    let mut decoder = Decoder::new()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    use ffmpeg_next::sys::*;
+    use std::ffi::CString;
+    ffmpeg_next::init().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
     std::thread::spawn(move || {
         let mut receiver = match fenkvm_video::Receiver::bind(fenkvm_proto::VIDEO_PORT) {
@@ -171,6 +170,25 @@ fn video_client() -> std::io::Result<()> {
             }
         }
     });
+    // VAAPI hardware decode in-process (Moonlight path), no pipe.
+    let codec = unsafe { avcodec_find_decoder(AVCodecID::AV_CODEC_ID_H264) };
+    if codec.is_null() { return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "h264")); }
+    let ctx = unsafe { avcodec_alloc_context3(codec) };
+    let mut hw_ctx: *mut AVBufferRef = std::ptr::null_mut();
+    let device = CString::new("/dev/dri/renderD128").unwrap();
+    let ret = unsafe {
+        av_hwdevice_ctx_create(&mut hw_ctx, AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            device.as_ptr(), std::ptr::null_mut(), 0)
+    };
+    if ret < 0 { return Err(std::io::Error::new(std::io::ErrorKind::Other, "vaapi device")); }
+    unsafe {
+        (*ctx).hw_device_ctx = av_buffer_ref(hw_ctx);
+        (*ctx).get_format = Some(get_vaapi_format);
+        (*ctx).thread_count = 1;
+        if avcodec_open2(ctx, codec, std::ptr::null_mut()) < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other, "codec open"));
+        }
+    }
     let sdl = sdl2::init().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     let video = sdl.video().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     let (w, h) = (1600u32, 900u32);
@@ -181,36 +199,66 @@ fn video_client() -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let creator = canvas.texture_creator();
     let mut texture = creator.create_texture_streaming(
-        sdl2::pixels::PixelFormatEnum::IYUV, w, h)
+        sdl2::pixels::PixelFormatEnum::NV12, w, h)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let mut events = sdl.event_pump()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    println!("fenkvm video client listening {}", fenkvm_proto::VIDEO_PORT);
+    println!("fenkvm video client listening {} (vaapi)", fenkvm_proto::VIDEO_PORT);
+    let packet = unsafe { av_packet_alloc() };
+    let frame = unsafe { av_frame_alloc() };
+    let sw_frame = unsafe { av_frame_alloc() };
     loop {
         for event in events.poll_iter() {
             if matches!(event, sdl2::event::Event::Quit { .. }) { return Ok(()); }
         }
         let data = rx.recv()
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver"))?;
-        match decoder.decode(&data) {
-            Ok(Some(frame)) => {
-                let (fw, fh) = frame.dimensions();
-                if fw as u32 == w && fh as u32 == h {
-                    let strides = frame.strides();
-                    texture.update_yuv(None,
-                        frame.y(), strides.0,
-                        frame.u(), strides.1,
-                        frame.v(), strides.2)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                    canvas.copy(&texture, None, None)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                    canvas.present();
+        unsafe {
+            av_packet_unref(packet);
+            if av_new_packet(packet, data.len() as i32) < 0 { continue; }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), (*packet).data, data.len());
+            if avcodec_send_packet(ctx, packet) < 0 { continue; }
+            while avcodec_receive_frame(ctx, frame) == 0 {
+                av_frame_unref(sw_frame);
+                (*sw_frame).format = AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+                if av_hwframe_transfer_data(sw_frame, frame, 0) < 0 { continue; }
+                let stride = (*sw_frame).linesize[0] as usize;
+                let y_size = stride * h as usize;
+                let uv_stride = (*sw_frame).linesize[1] as usize;
+                let mut buf = vec![0u8; (w * h * 3 / 2) as usize];
+                for row in 0..h as usize {
+                    let src = (*sw_frame).data[0].add(row * stride);
+                    std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(row * w as usize), w as usize);
                 }
+                for row in 0..(h / 2) as usize {
+                    let src = (*sw_frame).data[1].add(row * uv_stride);
+                    std::ptr::copy_nonoverlapping(src,
+                        buf.as_mut_ptr().add((w * h) as usize + row * w as usize), w as usize);
+                }
+                let _ = y_size;
+                texture.update(None, &buf, w as usize)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                canvas.copy(&texture, None, None)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                canvas.present();
             }
-            Ok(None) => {}
-            Err(e) => eprintln!("decode: {e}"),
         }
     }
+}
+
+unsafe extern "C" fn get_vaapi_format(
+    _ctx: *mut ffmpeg_next::sys::AVCodecContext,
+    formats: *const ffmpeg_next::sys::AVPixelFormat,
+) -> ffmpeg_next::sys::AVPixelFormat {
+    use ffmpeg_next::sys::AVPixelFormat;
+    let mut p = formats;
+    while *p != AVPixelFormat::AV_PIX_FMT_NONE {
+        if *p == AVPixelFormat::AV_PIX_FMT_VAAPI {
+            return *p;
+        }
+        p = p.add(1);
+    }
+    AVPixelFormat::AV_PIX_FMT_NONE
 }
 
 fn connect(host: &str) -> std::io::Result<()> {

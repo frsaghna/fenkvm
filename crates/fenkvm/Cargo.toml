@@ -12,3 +12,4 @@ fenkvm-video = { path = "../fenkvm-video" }
 sdl2 = "0.37"
 openh264 = "0.6"
 libc = "0.2"
+ffmpeg-next = "9"
