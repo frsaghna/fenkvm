@@ -11,3 +11,4 @@ fenkvm-input = { path = "../fenkvm-input" }
 fenkvm-video = { path = "../fenkvm-video" }
 sdl2 = "0.37"
 openh264 = "0.6"
+libc = "0.2"

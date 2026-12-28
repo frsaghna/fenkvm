@@ -79,10 +79,14 @@ fn client(host: &str) -> std::io::Result<()> {
         if shifts.len() == 2 {
             // All keys up on host so nothing sticks (Enter spam),
             // then reset local trackpad in Hyprland (libinput state).
-            let ups: Vec<Event> = (0..0x300u16)
-                .map(|code| Event { typ: 1, code, value: 0 }).collect();
-            Event::encode_batch(&ups, &mut wire);
-            let _ = sock.send_to(&wire, (host, KEYBOARD_PORT));
+            for _ in 0..2 {
+                for chunk in (0..0x300u16).collect::<Vec<_>>().chunks(100) {
+                    let ups: Vec<Event> = chunk.iter()
+                        .map(|&code| Event { typ: 1, code, value: 0 }).collect();
+                    Event::encode_batch(&ups, &mut wire);
+                    let _ = sock.send_to(&wire, (host, KEYBOARD_PORT));
+                }
+            }
             println!("release combo; ungrabbing");
             // libinput keeps stuck finger state after ungrab. Toggle
             // must happen AFTER this process exits and releases the
@@ -154,7 +158,7 @@ fn video_client() -> std::io::Result<()> {
     use openh264::formats::YUVSource;
     let mut decoder = Decoder::new()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
     std::thread::spawn(move || {
         let mut receiver = match fenkvm_video::Receiver::bind(fenkvm_proto::VIDEO_PORT) {
             Ok(r) => r,
@@ -162,7 +166,7 @@ fn video_client() -> std::io::Result<()> {
         };
         loop {
             match receiver.next_frame() {
-                Ok(frame) => { let _ = tx.send(frame); }
+                Ok(frame) => { let _ = tx.try_send(frame); }
                 Err(_) => return,
             }
         }
@@ -173,7 +177,7 @@ fn video_client() -> std::io::Result<()> {
     let window = video.window("fenkvm", w, h)
         .position_centered().resizable().build()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let mut canvas = window.into_canvas().accelerated().build()
+    let mut canvas = window.into_canvas().accelerated().present_vsync().build()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let creator = canvas.texture_creator();
     let mut texture = creator.create_texture_streaming(

@@ -7,3 +7,4 @@ license = "MIT"
 
 [dependencies]
 fenkvm-proto = { path = "../fenkvm-proto" }
+libc = "0.2"

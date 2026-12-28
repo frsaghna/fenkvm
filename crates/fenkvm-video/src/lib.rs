@@ -26,8 +26,8 @@ impl Host {
         let child = Command::new("wf-recorder")
             .args([
                 "-r", "30", "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
-                "-p", "g=30", "-p", "bf=0", "-p", "qp=18",
-                "-p", "b=40M", "-p", "maxrate=40M", "-p", "bufsize=20M",
+                "-p", "g=30", "-p", "bf=0", "-p", "qp=22",
+                "-p", "b=15M", "-p", "maxrate=15M", "-p", "bufsize=7M",
                 "-m", "h264", "-f", "pipe:1",
             ])
             .stdout(Stdio::piped())
@@ -105,8 +105,17 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn bind(port: u16) -> io::Result<Self> {
+        let sock = UdpSocket::bind(("0.0.0.0", port))?;
+        // 8 MiB receive buffer: keyframe bursts overflow the default.
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let size: libc::c_int = 8 * 1024 * 1024;
+            libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF,
+                &size as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
         Ok(Self {
-            sock: UdpSocket::bind(("0.0.0.0", port))?,
+            sock,
             partials: HashMap::new(),
             newest_delivered: 0,
             dropped: 0,

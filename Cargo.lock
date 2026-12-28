@@ -39,6 +39,7 @@ dependencies = [
  "fenkvm-input",
  "fenkvm-proto",
  "fenkvm-video",
+ "libc",
  "openh264",
  "sdl2",
 ]
@@ -60,6 +61,7 @@ name = "fenkvm-video"
 version = "0.1.0"
 dependencies = [
  "fenkvm-proto",
+ "libc",
 ]
 
 [[package]]
