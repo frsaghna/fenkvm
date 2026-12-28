@@ -9,6 +9,7 @@ license = "MIT"
 fenkvm-proto = { path = "../fenkvm-proto" }
 fenkvm-input = { path = "../fenkvm-input" }
 fenkvm-video = { path = "../fenkvm-video" }
+fenkvm-audio = { path = "../fenkvm-audio" }
 sdl2 = "0.37"
 openh264 = "0.6"
 libc = "0.2"

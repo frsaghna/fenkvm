@@ -318,7 +318,7 @@ impl EglPresenter {
                 return Err(err("eglMakeCurrent"));
             }
             // Lowest latency: no swap throttling, compositor vsyncs.
-            eglSwapInterval(display, 0);
+            eglSwapInterval(display, 1);
 
             let program = glCreateProgram();
             glAttachShader(program, compile(GL_VERTEX_SHADER, VERT)?);

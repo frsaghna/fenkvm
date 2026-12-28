@@ -5,6 +5,8 @@
 pub const TRACKPAD_PORT: u16 = 53321;
 pub const KEYBOARD_PORT: u16 = 53322;
 pub const VIDEO_PORT: u16 = 53323;
+pub const AUDIO_PORT: u16 = 53325;
+pub const AUDIO_HELLO_PORT: u16 = 53326;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Event {

@@ -125,6 +125,9 @@ fn main() {
             None => usage(),
         },
         Some("video-client") => video_client(),
+        Some("audio-host") => fenkvm_audio::host_auto(
+            fenkvm_proto::AUDIO_HELLO_PORT, fenkvm_proto::AUDIO_PORT),
+        Some("audio-client") => fenkvm_audio::client(fenkvm_proto::AUDIO_PORT),
         Some("connect") => match args.get(2) {
             Some(h) => connect(h),
             None => usage(),
@@ -151,6 +154,10 @@ fn video_host(addr: &str) -> std::io::Result<()> {
             let (_, from) = sock.recv_from(&mut buf)?;
             let ip = from.ip().to_string();
             println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
+            // Physical panel off while streaming headless.
+            let _ = std::process::Command::new("hyprctl")
+                .args(["dispatch", "dpms", "off", "HDMI-A-1"])
+                .spawn();
             // Stream until capture ends or next hello restarts us
             // via service restart; each hello gets fresh SPS.
             let _ = fenkvm_video::Host::start()?.run(&ip, fenkvm_proto::VIDEO_PORT);
@@ -330,6 +337,20 @@ unsafe extern "C" fn get_vaapi_format(
 fn connect(host: &str) -> std::io::Result<()> {
     let hello = UdpSocket::bind("0.0.0.0:0")?;
     hello.send_to(b"fenkvm hello", (host, fenkvm_proto::VIDEO_PORT + 1))?;
+    hello.send_to(b"fenkvm hello", (host, fenkvm_proto::AUDIO_HELLO_PORT))?;
+    // Audio heartbeat: host restores fenbox's real sink when these stop.
+    {
+        let host = host.to_string();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _ = hello.send_to(b"fenkvm hello", (host.as_str(), fenkvm_proto::AUDIO_HELLO_PORT));
+        });
+    }
+    std::thread::spawn(|| {
+        if let Err(e) = fenkvm_audio::client(fenkvm_proto::AUDIO_PORT) {
+            eprintln!("audio client: {e}");
+        }
+    });
     let host = host.to_string();
     std::thread::spawn(move || {
         if let Err(e) = client(&host) {
