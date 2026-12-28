@@ -62,6 +62,29 @@ Relay servers, accounts, IT-support features, Qt, Windows/macOS,
 multi-monitor streaming, strangers' hardware. Own machines, own
 network, feel first.
 
+## Install
+
+```bash
+./install.sh            # asks role, host LAN/Tailscale addresses,
+                        # autostart, audio + input defaults; builds
+                        # release, installs ~/.local/bin/fenkvm, adds
+                        # it to PATH if missing, runs `fenkvm setup`,
+                        # prints the firewall commands
+```
+
+Non-interactive and dry-run modes exist for scripting and previews:
+
+```bash
+./install.sh --yes --role client --host-lan 192.168.1.38 \
+    --host-tailscale 100.120.82.52 --audio-input no --mouse yes
+./install.sh --dry-run --yes --role host   # print actions, change nothing
+./install.sh --help                        # all flags / env vars
+```
+
+Re-running is safe: existing config values become the prompt defaults,
+the binary is replaced atomically, and the PATH entry is added once.
+Run it on both machines — once as `host`, once as `client`.
+
 ## Setup / TUI
 
 ```bash
