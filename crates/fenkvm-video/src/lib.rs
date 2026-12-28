@@ -36,29 +36,58 @@ impl Host {
                 "-m", "h264", "-f", "pipe:1",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()?;
         Ok(Self { child, frame_id: 0 })
     }
 
     /// Stream access units to `addr` until capture ends.
     pub fn run(&mut self, addr: &str, port: u16) -> io::Result<()> {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        self.run_with_stop(addr, port, &never)
+    }
+
+    /// Like `run`, but returns promptly when `stop` is set (client
+    /// session ended) so the host can restart capture fresh on the
+    /// next connect instead of streaming to a gone client forever.
+    pub fn run_with_stop(&mut self, addr: &str, port: u16,
+                         stop: &std::sync::atomic::AtomicBool) -> io::Result<()> {
         let sock = UdpSocket::bind("0.0.0.0:0")?;
         let mut out = self.child.stdout.take().expect("piped stdout");
+        // Nonblocking pipe: poll stop flag between reads.
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let flags = libc::fcntl(out.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(out.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
         let mut buf = vec![0u8; 65536];
         let mut pending: Vec<u8> = Vec::new();
         loop {
-            let n = out.read(&mut buf)?;
-            if n == 0 { return Ok(()); }
-            pending.extend_from_slice(&buf[..n]);
-            while let Some(pos) = find_next_frame(&pending) {
-                let frame: Vec<u8> = pending.drain(..pos).collect();
-                if frame.len() > 4 {
-                    if self.frame_id < 5 || self.frame_id % 60 == 0 {
-                        eprintln!("frame {} {}B", self.frame_id + 1, frame.len());
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            match out.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    pending.extend_from_slice(&buf[..n]);
+                    while let Some(pos) = find_next_frame(&pending) {
+                        let frame: Vec<u8> = pending.drain(..pos).collect();
+                        if frame.len() > 4 {
+                            if self.frame_id < 5 || self.frame_id % 60 == 0 {
+                                eprintln!("frame {} {}B", self.frame_id + 1, frame.len());
+                            }
+                            self.send_frame(&sock, addr, port, &frame)?;
+                        }
                     }
-                    self.send_frame(&sock, addr, port, &frame)?;
                 }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(status)) = self.child.try_wait() {
+                        return Err(io::Error::new(io::ErrorKind::Other,
+                            format!("wf-recorder exited: {status}")));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -79,6 +108,13 @@ impl Host {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

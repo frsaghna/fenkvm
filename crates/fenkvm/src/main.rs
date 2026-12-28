@@ -235,87 +235,266 @@ fn main() {
     }
 }
 
-fn workspace_rules(monitor: &str) {
-    let lua = format!("for i=1,9 do hl.workspace_rule({{workspace=tostring(i), monitor=\"{monitor}\"}}) end");
-    let _ = std::process::Command::new("hyprctl").args(["eval", &lua]).spawn();
+// --- Hyprland helpers (host display lifecycle) ---
+//
+// Boot lifecycle rule: never disable the physical panel until the
+// headless capture target exists and is verified. Headless outputs
+// do not survive reboot, so a hello after boot must create
+// FENKVM1080 first; previously the panel was disabled anyway,
+// wf-recorder died on the missing output, the process exited and
+// took the restore watchdog with it, leaving the panel off.
+
+fn hyprctl(args: &[&str]) -> Option<String> {
+    let runtime = std::env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let mut cmd = std::process::Command::new("hyprctl");
+    cmd.args(args).env("XDG_RUNTIME_DIR", &runtime);
+    // Service env has no HYPRLAND_INSTANCE_SIGNATURE; discover it
+    // fresh each call (it changes when Hyprland restarts).
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        if let Ok(entries) = std::fs::read_dir(format!("{runtime}/hypr")) {
+            if let Some(sig) = entries.flatten().next() {
+                cmd.env("HYPRLAND_INSTANCE_SIGNATURE", sig.file_name());
+            }
+        }
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).to_string())
+        }
+        Ok(out) => {
+            eprintln!("hyprctl {} failed: {}", args.join(" "),
+                String::from_utf8_lossy(&out.stderr).trim());
+            None
+        }
+        Err(e) => {
+            eprintln!("hyprctl {} failed: {e}", args.join(" "));
+            None
+        }
+    }
 }
 
-fn dpms(action: &str) {
-    let _ = std::process::Command::new("hyprctl")
-        .args(["dispatch", &format!("hl.dsp.dpms({{ action = \"{action}\", monitor = \"HDMI-A-1\" }})")])
-        .spawn();
+fn hypr_eval(lua: &str) -> bool {
+    hyprctl(&["eval", lua]).is_some()
+}
+
+/// Monitor names from `hyprctl monitors` (enabled only) or
+/// `hyprctl monitors all` (including disabled).
+fn monitor_names(all: bool) -> Vec<String> {
+    let args: &[&str] = if all { &["monitors", "all"] } else { &["monitors"] };
+    hyprctl(args)
+        .map(|out| out.lines()
+            .filter_map(|l| l.strip_prefix("Monitor "))
+            .filter_map(|l| l.split_whitespace().next().map(String::from))
+            .collect())
+        .unwrap_or_default()
+}
+
+fn wait_monitor(name: &str, present: bool, tries: u32) -> bool {
+    for _ in 0..tries {
+        if monitor_names(false).iter().any(|m| m == name) == present {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    monitor_names(false).iter().any(|m| m == name) == present
+}
+
+/// Create the headless capture output if missing (reboot) and
+/// verify it is present and enabled before returning true.
+fn ensure_headless(cfg: &config::Config) -> bool {
+    let name = &cfg.headless_output;
+    if !monitor_names(true).iter().any(|m| m == name) {
+        println!("fenkvm video host creating headless output {name}");
+        if hyprctl(&["output", "create", "headless", name]).is_none() {
+            return false;
+        }
+        if !wait_monitor(name, true, 12) {
+            eprintln!("fenkvm video host headless {name} did not appear");
+            return false;
+        }
+    }
+    let lua = format!(
+        "hl.monitor({{output=\"{name}\", mode=\"1920x1080@60\", position=\"1600x0\", scale=1, disabled=false}})");
+    if !hypr_eval(&lua) {
+        return false;
+    }
+    if wait_monitor(name, true, 12) {
+        true
+    } else {
+        eprintln!("fenkvm video host headless {name} not enabled after configure");
+        false
+    }
+}
+
+fn workspace_rules(monitor: &str) {
+    let lua = format!("for i=1,9 do hl.workspace_rule({{workspace=tostring(i), monitor=\"{monitor}\"}}) end");
+    hypr_eval(&lua);
+}
+
+fn dpms(action: &str, monitor: &str) {
+    let lua = format!("hl.dsp.dpms({{ action = \"{action}\", monitor = \"{monitor}\" }})");
+    hyprctl(&["dispatch", &lua]);
+}
+
+/// Restore the physical panel and verify it came back; retry,
+/// because a panel left off is the worst failure mode here.
+fn restore_physical(cfg: &config::Config) {
+    for attempt in 1..=5 {
+        match cfg.display_behavior.as_str() {
+            "disable" => {
+                let lua = format!(
+                    "hl.monitor({{output=\"{}\", mode=\"1600x900@60\", position=\"0x0\", scale=1, disabled=false}})",
+                    cfg.physical_output);
+                hypr_eval(&lua);
+            }
+            _ => {}
+        }
+        dpms("on", &cfg.physical_output);
+        if wait_monitor(&cfg.physical_output, true, 4) {
+            workspace_rules(&cfg.physical_output);
+            println!("fenkvm video host panel on (verified)");
+            return;
+        }
+        eprintln!("fenkvm video host panel restore attempt {attempt} not verified, retrying");
+    }
+    eprintln!("fenkvm video host WARNING panel restore not verified");
+}
+
+static TERMINATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_terminate(_sig: libc::c_int) {
+    TERMINATE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn video_host(addr: &str) -> std::io::Result<()> {
-    if addr == "auto" {
-        // Wait for a client hello so autostart needs no fixed IP.
-        // Client re-sends hello every 2s as heartbeat; watchdog
-        // thread turns physical panel off while heartbeats arrive
-        // and back on after 6s silence (release or client crash).
-        let sock = UdpSocket::bind(("0.0.0.0", fenkvm_proto::VIDEO_PORT + 1))?;
-        sock.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
-        println!("fenkvm video host waiting for hello on {}", fenkvm_proto::VIDEO_PORT + 1);
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 64];
-            let mut last: Option<std::time::Instant> = None;
-            let mut panel_off = false;
-            loop {
-                match sock.recv_from(&mut buf) {
-                    Ok((_, from)) => {
-                        last = Some(std::time::Instant::now());
-                        if !panel_off {
-                            let cfg = config::Config::load();
-                            workspace_rules(&cfg.headless_output);
-                            let focus = format!("hl.dispatch(hl.dsp.focus({{monitor=\"{}\"}}))", cfg.headless_output);
-                            let _ = std::process::Command::new("hyprctl").args(["eval", &focus]).spawn();
-                            match cfg.display_behavior.as_str() {
-                                "disable" => {
-                                    let lua = format!("hl.monitor({{output=\"{}\", disabled=true}})", cfg.physical_output);
-                                    let _ = std::process::Command::new("hyprctl").args(["eval", &lua]).spawn();
-                                }
-                                "dpms" => dpms("off"),
-                                _ => {}
-                            }
-                            panel_off = true;
-                            println!("fenkvm video host panel off");
-                        }
-                        let _ = tx.send(from.ip().to_string());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut => {
-                        if panel_off
-                            && last.map_or(false, |t| t.elapsed() > std::time::Duration::from_secs(6))
-                        {
-                            let cfg = config::Config::load();
-                            match cfg.display_behavior.as_str() {
-                                "disable" => {
-                                    let lua = format!("hl.monitor({{output=\"{}\", mode=\"1600x900@60\", position=\"0x0\", scale=1, disabled=false}})", cfg.physical_output);
-                                    let _ = std::process::Command::new("hyprctl").args(["eval", &lua]).spawn();
-                                }
-                                "dpms" => dpms("on"),
-                                _ => {}
-                            }
-                            workspace_rules(&cfg.physical_output);
-                            panel_off = false;
-                            println!("fenkvm video host panel on (heartbeat timeout)");
-                        }
-                    }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
-                }
-            }
-        });
-        let ip = rx.recv().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-        println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
+    if addr != "auto" {
         let cfg = config::Config::load();
+        if !ensure_headless(&cfg) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Other,
+                "headless capture output unavailable"));
+        }
+        println!("fenkvm video host -> {addr}:{}", fenkvm_proto::VIDEO_PORT);
         return fenkvm_video::Host::start_with(&cfg.headless_output, cfg.bitrate_mbps, cfg.qp, cfg.fps)?
-            .run(&ip, fenkvm_proto::VIDEO_PORT);
+            .run(addr, fenkvm_proto::VIDEO_PORT);
     }
-    println!("fenkvm video host -> {addr}:{}", fenkvm_proto::VIDEO_PORT);
+    // Wait for a client hello so autostart needs no fixed IP.
+    // Client re-sends hello every 2s as heartbeat. Watchdog thread
+    // owns display lifecycle: on first hello create+verify the
+    // headless output, only then disable the physical panel; after
+    // 6s heartbeat silence (release or client crash) stop the
+    // stream and restore the panel. Main thread streams and
+    // restarts capture if wf-recorder dies, so a capture failure
+    // can never kill the watchdog and strand the panel off.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_terminate as usize);
+        libc::signal(libc::SIGINT, on_terminate as usize);
+    }
+    // Self-heal a panel left disabled by a crashed previous run.
     {
         let cfg = config::Config::load();
-        fenkvm_video::Host::start_with(&cfg.headless_output, cfg.bitrate_mbps, cfg.qp, cfg.fps)?
-            .run(addr, fenkvm_proto::VIDEO_PORT)
+        if cfg.display_behavior == "disable"
+            && !monitor_names(false).iter().any(|m| m == &cfg.physical_output)
+            && monitor_names(true).iter().any(|m| m == &cfg.physical_output)
+        {
+            println!("fenkvm video host physical panel left disabled, restoring");
+            restore_physical(&cfg);
+        }
+    }
+    let sock = UdpSocket::bind(("0.0.0.0", fenkvm_proto::VIDEO_PORT + 1))?;
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+    println!("fenkvm video host waiting for hello on {}", fenkvm_proto::VIDEO_PORT + 1);
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watchdog_stop = stop.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let mut last: Option<std::time::Instant> = None;
+        let mut session = false;
+        loop {
+            if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
+                watchdog_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                if session {
+                    restore_physical(&config::Config::load());
+                }
+                std::process::exit(0);
+            }
+            match sock.recv_from(&mut buf) {
+                Ok((_, from)) => {
+                    last = Some(std::time::Instant::now());
+                    if !session {
+                        let cfg = config::Config::load();
+                        // Verify capture target BEFORE touching the
+                        // physical panel. On failure stay inactive;
+                        // the next heartbeat retries.
+                        if !ensure_headless(&cfg) {
+                            eprintln!("fenkvm video host hello ignored: no capture target, panel untouched");
+                            continue;
+                        }
+                        workspace_rules(&cfg.headless_output);
+                        let focus = format!("hl.dispatch(hl.dsp.focus({{monitor=\"{}\"}}))", cfg.headless_output);
+                        hypr_eval(&focus);
+                        match cfg.display_behavior.as_str() {
+                            "disable" => {
+                                let lua = format!("hl.monitor({{output=\"{}\", disabled=true}})", cfg.physical_output);
+                                hypr_eval(&lua);
+                                if !wait_monitor(&cfg.physical_output, false, 8) {
+                                    eprintln!("fenkvm video host physical panel disable not verified");
+                                }
+                            }
+                            "dpms" => dpms("off", &cfg.physical_output),
+                            _ => {}
+                        }
+                        session = true;
+                        watchdog_stop.store(false, std::sync::atomic::Ordering::SeqCst);
+                        println!("fenkvm video host panel off");
+                        let _ = tx.send(from.ip().to_string());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {
+                    if session
+                        && last.map_or(false, |t| t.elapsed() > std::time::Duration::from_secs(6))
+                    {
+                        watchdog_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        session = false;
+                        restore_physical(&config::Config::load());
+                        println!("fenkvm video host panel restored (heartbeat timeout)");
+                    }
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
+            }
+        }
+    });
+    loop {
+        let ip = match rx.recv() {
+            Ok(ip) => ip,
+            Err(_) => return Ok(()),
+        };
+        // Stream until session ends (stop) ; restart capture if it
+        // dies mid-session instead of exiting with the watchdog.
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let cfg = config::Config::load();
+            if !ensure_headless(&cfg) {
+                eprintln!("fenkvm video host capture target missing, retrying");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            }
+            println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
+            match fenkvm_video::Host::start_with(&cfg.headless_output, cfg.bitrate_mbps, cfg.qp, cfg.fps) {
+                Ok(mut host) => {
+                    if let Err(e) = host.run_with_stop(&ip, fenkvm_proto::VIDEO_PORT, &stop) {
+                        eprintln!("fenkvm video host stream ended: {e}");
+                    }
+                }
+                Err(e) => eprintln!("fenkvm video host capture start failed: {e}"),
+            }
+            if !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                eprintln!("fenkvm video host capture died mid-session, restarting");
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
     }
 }
 

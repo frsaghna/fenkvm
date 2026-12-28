@@ -47,7 +47,7 @@ fn install_host_services(exe: &str) -> io::Result<Vec<String>> {
         let unit = format!(
 "[Unit]\nDescription={desc}\nAfter=graphical-session.target\n\n\
 [Service]\nEnvironment=WAYLAND_DISPLAY=wayland-1\n\
-ExecStart={exe} {args}\nRestart=on-failure\nRestartSec=2\n\n\
+ExecStart={exe} {args}\nRestart=on-failure\nRestartSec=2\nTimeoutStopSec=5\n\n\
 [Install]\nWantedBy=graphical-session.target\n");
         std::fs::write(dir.join(format!("{name}.service")), unit)?;
         names.push(name.to_string());
@@ -106,8 +106,7 @@ pub fn setup(args: &[String]) -> io::Result<()> {
         }
         println!("  firewall (host, run once with sudo):");
         println!("    sudo ufw allow from 192.168.1.0/24 to any port 53321:53329 proto udp comment fenkvm-lan");
-        println!("  headless output {} must exist for video (recreate after reboot):", cfg.headless_output);
-        println!("    hyprctl output create headless {}", cfg.headless_output);
+        println!("  headless output {} is created automatically on connect", cfg.headless_output);
     } else {
         println!("  firewall (client, run once with sudo):");
         println!("    sudo ufw allow from {} to any port 53323 proto udp comment fenkvm-video", cfg.host_lan);
