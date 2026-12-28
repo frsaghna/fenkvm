@@ -118,6 +118,10 @@ fn main() {
             None => usage(),
         },
         Some("video-client") => video_client(),
+        Some("connect") => match args.get(2) {
+            Some(h) => connect(h),
+            None => usage(),
+        },
         Some("client") => match args.get(2) {
             Some(h) => client(h),
             None => usage(),
@@ -131,6 +135,16 @@ fn main() {
 }
 
 fn video_host(addr: &str) -> std::io::Result<()> {
+    if addr == "auto" {
+        // Wait for a client hello so autostart needs no fixed IP.
+        let sock = UdpSocket::bind(("0.0.0.0", fenkvm_proto::VIDEO_PORT + 1))?;
+        println!("fenkvm video host waiting for hello on {}", fenkvm_proto::VIDEO_PORT + 1);
+        let mut buf = [0u8; 64];
+        let (_, from) = sock.recv_from(&mut buf)?;
+        let ip = from.ip().to_string();
+        println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
+        return fenkvm_video::Host::start()?.run(&ip, fenkvm_proto::VIDEO_PORT);
+    }
     println!("fenkvm video host -> {addr}:{}", fenkvm_proto::VIDEO_PORT);
     fenkvm_video::Host::start()?.run(addr, fenkvm_proto::VIDEO_PORT)
 }
@@ -193,4 +207,17 @@ fn video_client() -> std::io::Result<()> {
             Err(e) => eprintln!("decode: {e}"),
         }
     }
+}
+
+fn connect(host: &str) -> std::io::Result<()> {
+    let hello = UdpSocket::bind("0.0.0.0:0")?;
+    hello.send_to(b"fenkvm hello", (host, fenkvm_proto::VIDEO_PORT + 1))?;
+    let host = host.to_string();
+    std::thread::spawn(move || {
+        if let Err(e) = client(&host) {
+            eprintln!("input client: {e}");
+        }
+        std::process::exit(0);
+    });
+    video_client()
 }
