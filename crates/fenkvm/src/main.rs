@@ -113,6 +113,11 @@ fn main() {
             for d in ds { println!("{}  {}", d.path, d.name); }
         }),
         Some("host") => host(),
+        Some("video-host") => match args.get(2) {
+            Some(h) => video_host(h),
+            None => usage(),
+        },
+        Some("video-client") => video_client(),
         Some("client") => match args.get(2) {
             Some(h) => client(h),
             None => usage(),
@@ -122,5 +127,70 @@ fn main() {
     if let Err(e) = result {
         eprintln!("fenkvm: {e}");
         std::process::exit(1);
+    }
+}
+
+fn video_host(addr: &str) -> std::io::Result<()> {
+    println!("fenkvm video host -> {addr}:{}", fenkvm_proto::VIDEO_PORT);
+    fenkvm_video::Host::start()?.run(addr, fenkvm_proto::VIDEO_PORT)
+}
+
+fn video_client() -> std::io::Result<()> {
+    use openh264::decoder::Decoder;
+    use openh264::formats::YUVSource;
+    let mut decoder = Decoder::new()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
+    std::thread::spawn(move || {
+        let mut receiver = match fenkvm_video::Receiver::bind(fenkvm_proto::VIDEO_PORT) {
+            Ok(r) => r,
+            Err(e) => { eprintln!("bind: {e}"); return; }
+        };
+        loop {
+            match receiver.next_frame() {
+                Ok(frame) => { let _ = tx.send(frame); }
+                Err(_) => return,
+            }
+        }
+    });
+    let sdl = sdl2::init().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let video = sdl.video().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let (w, h) = (1600u32, 900u32);
+    let window = video.window("fenkvm", w, h)
+        .position_centered().resizable().build()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut canvas = window.into_canvas().accelerated().build()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let creator = canvas.texture_creator();
+    let mut texture = creator.create_texture_streaming(
+        sdl2::pixels::PixelFormatEnum::IYUV, w, h)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut events = sdl.event_pump()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    println!("fenkvm video client listening {}", fenkvm_proto::VIDEO_PORT);
+    loop {
+        for event in events.poll_iter() {
+            if matches!(event, sdl2::event::Event::Quit { .. }) { return Ok(()); }
+        }
+        let data = rx.recv()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver"))?;
+        match decoder.decode(&data) {
+            Ok(Some(frame)) => {
+                let (fw, fh) = frame.dimensions();
+                if fw as u32 == w && fh as u32 == h {
+                    let strides = frame.strides();
+                    texture.update_yuv(None,
+                        frame.y(), strides.0,
+                        frame.u(), strides.1,
+                        frame.v(), strides.2)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    canvas.copy(&texture, None, None)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    canvas.present();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("decode: {e}"),
+        }
     }
 }

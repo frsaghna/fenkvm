@@ -1,0 +1,9 @@
+[package]
+name = "fenkvm-video"
+version = "0.1.0"
+edition = "2021"
+description = "Latest-frame-only video transport for fenkvm"
+license = "MIT"
+
+[dependencies]
+fenkvm-proto = { path = "../fenkvm-proto" }
