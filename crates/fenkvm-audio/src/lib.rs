@@ -154,6 +154,10 @@ fn restore_sink(routed: RoutedSink) {
 /// Stream host audio to `addr:port` until `generation` changes
 /// (new hello) or capture ends.
 pub fn host_stream(addr: &str, port: u16, generation: Arc<AtomicU64>, my_gen: u64) -> io::Result<()> {
+    host_stream_bitrate(addr, port, generation, my_gen, 128)
+}
+
+pub fn host_stream_bitrate(addr: &str, port: u16, generation: Arc<AtomicU64>, my_gen: u64, bitrate_kbps: u32) -> io::Result<()> {
     let monitor = NULL_SINK.to_string();
     println!("fenkvm audio host capturing {monitor} -> {addr}:{port}");
     let mut cmd = Command::new("pw-record");
@@ -178,7 +182,7 @@ pub fn host_stream(addr: &str, port: u16, generation: Arc<AtomicU64>, my_gen: u6
         return Err(err("opus_encoder_create"));
     }
     unsafe {
-        opus_encoder_ctl(enc, OPUS_SET_BITRATE_REQUEST, 128_000i32);
+        opus_encoder_ctl(enc, OPUS_SET_BITRATE_REQUEST, (bitrate_kbps * 1000) as i32);
         opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY_REQUEST, 5i32);
         opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC_REQUEST, 1i32);
         opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5i32);
@@ -224,6 +228,10 @@ struct Session {
 /// capture); repeated hellos from the same client are heartbeats.
 /// Watchdog restores the previous sink after HEARTBEAT_TIMEOUT.
 pub fn host_auto(hello_port: u16, audio_port: u16) -> io::Result<()> {
+    host_auto_bitrate(hello_port, audio_port, 128)
+}
+
+pub fn host_auto_bitrate(hello_port: u16, audio_port: u16, bitrate_kbps: u32) -> io::Result<()> {
     let sock = UdpSocket::bind(("0.0.0.0", hello_port))?;
     println!("fenkvm audio host waiting for hello on {hello_port}");
     let generation = Arc::new(AtomicU64::new(0));
@@ -280,7 +288,7 @@ pub fn host_auto(hello_port: u16, audio_port: u16) -> io::Result<()> {
         let my_gen = generation.fetch_add(1, Ordering::Relaxed) + 1;
         let gen = generation.clone();
         std::thread::spawn(move || {
-            if let Err(e) = host_stream(&ip, audio_port, gen, my_gen) {
+            if let Err(e) = host_stream_bitrate(&ip, audio_port, gen, my_gen, bitrate_kbps) {
                 eprintln!("fenkvm audio host stream: {e}");
             }
         });
@@ -290,15 +298,25 @@ pub fn host_auto(hello_port: u16, audio_port: u16) -> io::Result<()> {
 /// Audio client: bind UDP, decode Opus, play via pw-play.
 /// Runs until playback pipe breaks.
 pub fn client(port: u16) -> io::Result<()> {
+    client_output(port, "default")
+}
+
+pub fn client_output(port: u16, output: &str) -> io::Result<()> {
     let sock = UdpSocket::bind(("0.0.0.0", port))?;
     sock.set_read_timeout(Some(std::time::Duration::from_millis(5)))?;
     let mut cmd = Command::new("pw-play");
     runtime_env(&mut cmd);
+    let mut play_args = vec![
+        "--raw", "--rate", "48000", "--channels", "2",
+        "--format", "s16", "--latency", "80ms",
+    ];
+    if output != "default" && !output.is_empty() {
+        play_args.push("--target");
+        play_args.push(output);
+    }
+    play_args.push("-");
     let mut child: Child = cmd
-        .args([
-            "--raw", "--rate", "48000", "--channels", "2",
-            "--format", "s16", "--latency", "80ms", "-",
-        ])
+        .args(&play_args)
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;

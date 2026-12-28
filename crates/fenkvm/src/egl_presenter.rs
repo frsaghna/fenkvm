@@ -238,6 +238,10 @@ unsafe fn compile(kind: c_uint, src: &str) -> io::Result<c_uint> {
 
 impl EglPresenter {
     pub fn new(width: u32, height: u32) -> io::Result<Self> {
+        Self::new_opts(width, height, false, true)
+    }
+
+    pub fn new_opts(width: u32, height: u32, vsync: bool, fullscreen: bool) -> io::Result<Self> {
         let conn = Connection::connect_to_env()
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         let (globals, mut event_queue) = registry_queue_init(&conn)
@@ -251,7 +255,7 @@ impl EglPresenter {
         let window = xdg_shell.create_window(surface, WindowDecorations::None, &qh);
         window.set_title("fenkvm");
         window.set_app_id("fenkvm");
-        window.set_fullscreen(None);
+        if fullscreen { window.set_fullscreen(None); }
         window.commit();
 
         let mut app = App {
@@ -318,7 +322,7 @@ impl EglPresenter {
                 return Err(err("eglMakeCurrent"));
             }
             // Lowest latency: no swap throttling, compositor vsyncs.
-            eglSwapInterval(display, 0);
+            eglSwapInterval(display, if vsync { 1 } else { 0 });
 
             let program = glCreateProgram();
             glAttachShader(program, compile(GL_VERTEX_SHADER, VERT)?);

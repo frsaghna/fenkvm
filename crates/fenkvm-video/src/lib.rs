@@ -23,11 +23,16 @@ impl Host {
     /// as raw Annex B on stdout. Native capture replaces this later;
     /// transport and receiver stay the same.
     pub fn start() -> io::Result<Self> {
+        Self::start_with("FENKVM1080", 25, 18, 60)
+    }
+
+    pub fn start_with(output: &str, bitrate_mbps: u32, qp: u32, fps: u32) -> io::Result<Self> {
         let child = Command::new("wf-recorder")
             .args([
-                "-D", "-o", "FENKVM1080", "-r", "60", "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
-                "-p", "g=30", "-p", "bf=0", "-p", "qp=18",
-                "-p", "b=25M", "-p", "maxrate=25M", "-p", "bufsize=12M",
+                "-D", "-o", output, "-r", &fps.to_string(), "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
+                "-p", "g=30", "-p", "bf=0", "-p", &format!("qp={qp}"),
+                "-p", &format!("b={bitrate_mbps}M"), "-p", &format!("maxrate={bitrate_mbps}M"),
+                "-p", &format!("bufsize={}M", (bitrate_mbps / 2).max(2)),
                 "-m", "h264", "-f", "pipe:1",
             ])
             .stdout(Stdio::piped())

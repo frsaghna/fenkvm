@@ -1,14 +1,22 @@
+mod config;
 mod egl_presenter;
+mod setup;
+mod tui;
 
-use fenkvm_input::{find_keyboard, find_trackpad, list_devices, Grabbed, Virtual};
-use fenkvm_proto::{Event, KEYBOARD_PORT, TRACKPAD_PORT};
+use fenkvm_input::{find_keyboard, find_mouse, find_trackpad, list_devices, Grabbed, Virtual};
+use fenkvm_proto::{Event, KEYBOARD_PORT, MOUSE_PORT, TRACKPAD_PORT};
 use std::net::UdpSocket;
 
 fn usage() -> ! {
     eprintln!("fenkvm — LAN KVM that feels native\n\n\
+        fenkvm setup [--role host|client]  detect role, write config, autostart\n\
+        fenkvm tui                     dashboard + settings\n\
+        fenkvm status                  config + service status\n\
+        fenkvm config                  print config path + contents\n\
+        fenkvm connect [host-ip]       video+audio+input (config default)\n\
         fenkvm devices                 list input devices\n\
-        fenkvm host                    receive trackpad+keyboard (run on PC)\n\
-        fenkvm client <host-ip>        send trackpad+keyboard (run on laptop)\n\
+        fenkvm host                    receive trackpad+keyboard+mouse (run on PC)\n\
+        fenkvm client <host-ip>        send trackpad+keyboard+mouse (run on laptop)\n\
         both Shift keys releases the client");
     std::process::exit(2);
 }
@@ -16,14 +24,20 @@ fn usage() -> ! {
 fn host() -> std::io::Result<()> {
     let mut trackpad = Virtual::trackpad("fenkvm trackpad", 3520, 1945, 31)?;
     let mut keyboard = Virtual::keyboard("fenkvm keyboard")?;
+    let mut mouse = Virtual::mouse("fenkvm mouse")?;
     let tp_sock = UdpSocket::bind(("0.0.0.0", TRACKPAD_PORT))?;
     let kb_sock = UdpSocket::bind(("0.0.0.0", KEYBOARD_PORT))?;
+    let mouse_sock = UdpSocket::bind(("0.0.0.0", MOUSE_PORT))?;
     kb_sock.set_nonblocking(true)?;
-    println!("fenkvm host listening (trackpad {TRACKPAD_PORT}, keyboard {KEYBOARD_PORT})");
+    mouse_sock.set_nonblocking(true)?;
+    println!("fenkvm host listening (trackpad {TRACKPAD_PORT}, keyboard {KEYBOARD_PORT}, mouse {MOUSE_PORT})");
     let mut buf = [0u8; 65536];
     loop {
         if let Ok((n, _)) = kb_sock.recv_from(&mut buf) {
             keyboard.write_events(Event::decode_batch(&buf[..n]))?;
+        }
+        while let Ok((n, _)) = mouse_sock.recv_from(&mut buf) {
+            mouse.write_events(Event::decode_batch(&buf[..n]))?;
         }
         tp_sock.set_read_timeout(Some(std::time::Duration::from_millis(2)))?;
         if let Ok((n, _)) = tp_sock.recv_from(&mut buf) {
@@ -33,21 +47,43 @@ fn host() -> std::io::Result<()> {
 }
 
 fn client(host: &str) -> std::io::Result<()> {
+    client_opts(host, true, true, true)
+}
+
+fn client_opts(host: &str, use_trackpad: bool, use_keyboard: bool, use_mouse: bool) -> std::io::Result<()> {
     let tp = find_trackpad()?;
     let kb = find_keyboard()?;
     println!("trackpad: {} ({})", tp.name, tp.path);
     println!("keyboard: {} ({})", kb.name, kb.path);
+    let mouse = if use_mouse { find_mouse() } else { None };
+    match &mouse {
+        Some(m) => println!("mouse: {} ({})", m.name, m.path),
+        None if use_mouse => println!("mouse: none found (trackpad only)"),
+        None => println!("mouse: disabled in config"),
+    }
     // Let the launching Enter key release first, else the compositor
     // key-repeat timer keeps firing Enter into the local terminal
     // because it never sees the release (we grabbed it).
     std::thread::sleep(std::time::Duration::from_millis(400));
-    let mut tp_dev = Grabbed::open(&tp.path)?;
+    if !use_trackpad && !use_keyboard && mouse.is_none() {
+        println!("input disabled in config; parking");
+        loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
+    }
+    let mut tp_dev = if use_trackpad { Some(Grabbed::open(&tp.path)?) } else { None };
+    let mouse_dev = match &mouse {
+        Some(m) => match Grabbed::open(&m.path) {
+            Ok(d) => Some(d),
+            Err(e) => { eprintln!("mouse grab failed ({e}), continuing without"); None }
+        },
+        None => None,
+    };
     let mut kb_dev = Grabbed::open(&kb.path)?;
     let sock = UdpSocket::bind("0.0.0.0:0")?;
-    println!("grabbed both; both Shift keys = release");
+    println!("grabbed; both Shift keys = release");
     let tp_sock = sock.try_clone()?;
     let tp_host = host.to_string();
     std::thread::spawn(move || {
+        let Some(mut tp_dev) = tp_dev else { return };
         let mut buf = [0u8; 24 * 64];
         let mut events = Vec::new();
         let mut wire = Vec::new();
@@ -56,6 +92,19 @@ fn client(host: &str) -> std::io::Result<()> {
             let _ = tp_sock.send_to(&wire, (tp_host.as_str(), TRACKPAD_PORT));
         }
     });
+    if let Some(mut mouse_dev) = mouse_dev {
+        let mouse_sock = sock.try_clone()?;
+        let mouse_host = host.to_string();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 24 * 64];
+            let mut events = Vec::new();
+            let mut wire = Vec::new();
+            while mouse_dev.read_frame(&mut buf, &mut events).is_ok() {
+                Event::encode_batch(&events, &mut wire);
+                let _ = mouse_sock.send_to(&wire, (mouse_host.as_str(), MOUSE_PORT));
+            }
+        });
+    }
     let mut buf = [0u8; 24 * 64];
     let mut events = Vec::new();
     let mut wire = Vec::new();
@@ -89,6 +138,11 @@ fn client(host: &str) -> std::io::Result<()> {
                     let _ = sock.send_to(&wire, (host, KEYBOARD_PORT));
                 }
             }
+            // Mouse buttons up so no click sticks on host.
+            let ups: Vec<Event> = (0x110u16..=0x117)
+                .map(|code| Event { typ: 1, code, value: 0 }).collect();
+            Event::encode_batch(&ups, &mut wire);
+            let _ = sock.send_to(&wire, (host, MOUSE_PORT));
             println!("release combo; ungrabbing");
             // libinput keeps stuck finger state after ungrab. Toggle
             // must happen AFTER this process exits and releases the
@@ -108,8 +162,10 @@ fn client(host: &str) -> std::io::Result<()> {
             // Hard exit: SDL/VAAPI teardown races crash on release.
             unsafe { libc::_exit(0) }
         }
-        Event::encode_batch(&events, &mut wire);
-        sock.send_to(&wire, (host, KEYBOARD_PORT))?;
+        if use_keyboard {
+            Event::encode_batch(&events, &mut wire);
+            sock.send_to(&wire, (host, KEYBOARD_PORT))?;
+        }
     }
 }
 
@@ -125,13 +181,32 @@ fn main() {
             None => usage(),
         },
         Some("video-client") => video_client(),
-        Some("audio-host") => fenkvm_audio::host_auto(
-            fenkvm_proto::AUDIO_HELLO_PORT, fenkvm_proto::AUDIO_PORT),
-        Some("audio-client") => fenkvm_audio::client(fenkvm_proto::AUDIO_PORT),
-        Some("connect") => match args.get(2) {
-            Some(h) => connect(h),
-            None => usage(),
+        Some("setup") => setup::setup(&args[2..]),
+        Some("tui") => match tui::run() {
+            Ok(tui::TuiExit::Connect) => connect(config::Config::load().connect_addr()),
+            Ok(tui::TuiExit::Quit) => Ok(()),
+            Err(e) => Err(e),
         },
+        Some("status") => {
+            for line in setup::status_lines() { println!("{line}"); }
+            Ok(())
+        }
+        Some("config") => {
+            let cfg = config::Config::load();
+            println!("# {}", config::Config::path().display());
+            print!("{}", cfg.to_toml());
+            Ok(())
+        }
+        Some("audio-host") => fenkvm_audio::host_auto_bitrate(
+            fenkvm_proto::AUDIO_HELLO_PORT, fenkvm_proto::AUDIO_PORT,
+            config::Config::load().audio_bitrate_kbps),
+        Some("audio-client") => fenkvm_audio::client_output(
+            fenkvm_proto::AUDIO_PORT, &config::Config::load().audio_output),
+        Some("connect") => {
+            let cfg = config::Config::load();
+            let addr = args.get(2).map(String::as_str).unwrap_or_else(|| cfg.connect_addr());
+            connect(addr)
+        }
         Some("client") => match args.get(2) {
             Some(h) => client(h),
             None => usage(),
@@ -174,7 +249,18 @@ fn video_host(addr: &str) -> std::io::Result<()> {
                     Ok((_, from)) => {
                         last = Some(std::time::Instant::now());
                         if !panel_off {
-                            workspace_rules("FENKVM1080"); let _ = std::process::Command::new("hyprctl").args(["eval", "hl.dispatch(hl.dsp.focus({monitor=\"FENKVM1080\"}))"]).spawn(); let _ = std::process::Command::new("hyprctl").args(["eval", "hl.monitor({output=\"HDMI-A-1\", disabled=true})"]).spawn();
+                            let cfg = config::Config::load();
+                            workspace_rules(&cfg.headless_output);
+                            let focus = format!("hl.dispatch(hl.dsp.focus({{monitor=\"{}\"}}))", cfg.headless_output);
+                            let _ = std::process::Command::new("hyprctl").args(["eval", &focus]).spawn();
+                            match cfg.display_behavior.as_str() {
+                                "disable" => {
+                                    let lua = format!("hl.monitor({{output=\"{}\", disabled=true}})", cfg.physical_output);
+                                    let _ = std::process::Command::new("hyprctl").args(["eval", &lua]).spawn();
+                                }
+                                "dpms" => dpms("off"),
+                                _ => {}
+                            }
                             panel_off = true;
                             println!("fenkvm video host panel off");
                         }
@@ -185,7 +271,16 @@ fn video_host(addr: &str) -> std::io::Result<()> {
                         if panel_off
                             && last.map_or(false, |t| t.elapsed() > std::time::Duration::from_secs(6))
                         {
-                            let _ = std::process::Command::new("hyprctl").args(["eval", "hl.monitor({output=\"HDMI-A-1\", mode=\"1600x900@60\", position=\"0x0\", scale=1, disabled=false})"]).spawn(); workspace_rules("HDMI-A-1");
+                            let cfg = config::Config::load();
+                            match cfg.display_behavior.as_str() {
+                                "disable" => {
+                                    let lua = format!("hl.monitor({{output=\"{}\", mode=\"1600x900@60\", position=\"0x0\", scale=1, disabled=false}})", cfg.physical_output);
+                                    let _ = std::process::Command::new("hyprctl").args(["eval", &lua]).spawn();
+                                }
+                                "dpms" => dpms("on"),
+                                _ => {}
+                            }
+                            workspace_rules(&cfg.physical_output);
                             panel_off = false;
                             println!("fenkvm video host panel on (heartbeat timeout)");
                         }
@@ -196,10 +291,16 @@ fn video_host(addr: &str) -> std::io::Result<()> {
         });
         let ip = rx.recv().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
         println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
-        return fenkvm_video::Host::start()?.run(&ip, fenkvm_proto::VIDEO_PORT);
+        let cfg = config::Config::load();
+        return fenkvm_video::Host::start_with(&cfg.headless_output, cfg.bitrate_mbps, cfg.qp, cfg.fps)?
+            .run(&ip, fenkvm_proto::VIDEO_PORT);
     }
     println!("fenkvm video host -> {addr}:{}", fenkvm_proto::VIDEO_PORT);
-    fenkvm_video::Host::start()?.run(addr, fenkvm_proto::VIDEO_PORT)
+    {
+        let cfg = config::Config::load();
+        fenkvm_video::Host::start_with(&cfg.headless_output, cfg.bitrate_mbps, cfg.qp, cfg.fps)?
+            .run(addr, fenkvm_proto::VIDEO_PORT)
+    }
 }
 
 fn video_client() -> std::io::Result<()> {
@@ -255,7 +356,8 @@ fn video_client() -> std::io::Result<()> {
             _creator: Box<sdl2::render::TextureCreator<sdl2::video::WindowContext>>,
         },
     }
-    let mut presenter = match egl_presenter::EglPresenter::new(w, h) {
+    let cfg = config::Config::load();
+    let mut presenter = match egl_presenter::EglPresenter::new_opts(w, h, cfg.vsync, cfg.fullscreen) {
         Ok(p) => {
             println!("fenkvm presenter: EGLImage DMA-BUF (zero-copy)");
             Presenter::Egl(p)
@@ -370,6 +472,9 @@ unsafe extern "C" fn get_vaapi_format(
 }
 
 fn connect(host: &str) -> std::io::Result<()> {
+    let cfg = config::Config::load();
+    println!("fenkvm connect {host} (audio={} trackpad={} keyboard={} mouse={})",
+        cfg.audio_enabled, cfg.input_trackpad, cfg.input_keyboard, cfg.input_mouse);
     let hello = UdpSocket::bind("0.0.0.0:0")?;
     hello.send_to(b"fenkvm hello", (host, fenkvm_proto::VIDEO_PORT + 1))?;
     hello.send_to(b"fenkvm hello", (host, fenkvm_proto::AUDIO_HELLO_PORT))?;
@@ -382,14 +487,18 @@ fn connect(host: &str) -> std::io::Result<()> {
             let _ = hello.send_to(b"fenkvm hello", (host.as_str(), fenkvm_proto::VIDEO_PORT + 1));
         });
     }
-    std::thread::spawn(|| {
-        if let Err(e) = fenkvm_audio::client(fenkvm_proto::AUDIO_PORT) {
-            eprintln!("audio client: {e}");
-        }
-    });
+    if cfg.audio_enabled {
+        let output = cfg.audio_output.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = fenkvm_audio::client_output(fenkvm_proto::AUDIO_PORT, &output) {
+                eprintln!("audio client: {e}");
+            }
+        });
+    }
     let host = host.to_string();
+    let (use_tp, use_kb, use_mouse) = (cfg.input_trackpad, cfg.input_keyboard, cfg.input_mouse);
     std::thread::spawn(move || {
-        if let Err(e) = client(&host) {
+        if let Err(e) = client_opts(&host, use_tp, use_kb, use_mouse) {
             eprintln!("input client: {e}");
         }
         std::process::exit(0);

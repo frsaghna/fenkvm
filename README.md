@@ -16,7 +16,7 @@ Existing tools split the problem badly:
 - **AnyDesk/RustDesk** — built for IT support over relays, not for
   feel on your own LAN.
 
-fenkvm streams **raw input devices**: the client's trackpad and
+fenkvm streams **raw input devices**: the client's trackpad, mouse and
 keyboard are grabbed at the evdev level and recreated as virtual
 uinput devices on the host. The host compositor thinks a real
 trackpad is plugged in — 3-finger workspace swipes, natural scroll,
@@ -61,3 +61,21 @@ auto-detection lands with the Rust crate.
 Relay servers, accounts, IT-support features, Qt, Windows/macOS,
 multi-monitor streaming, strangers' hardware. Own machines, own
 network, feel first.
+
+## Setup / TUI
+
+```bash
+fenkvm setup            # detect host/client, write ~/.config/fenkvm/config.toml,
+                        # install autostart user services on host, firewall hints
+fenkvm tui              # dashboard: status, connect, audio output, input toggles,
+                        # bitrate/qp/fps, vsync, fullscreen, display behavior
+fenkvm status           # config + service status
+fenkvm config           # print config
+fenkvm connect          # uses config (lan/tailscale, audio/input toggles)
+fenkvm connect <ip>     # explicit host still works
+```
+
+Config underneath (`~/.config/fenkvm/config.toml`), TUI edits it.
+Defaults are the proven daily driver: LAN host, 25 Mbps qp18 60fps,
+vsync off, fullscreen, physical panel disabled while connected,
+audio on, trackpad+keyboard on.

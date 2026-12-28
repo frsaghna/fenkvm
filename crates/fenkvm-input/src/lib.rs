@@ -15,6 +15,7 @@ use std::os::unix::io::AsRawFd;
 const EVIOCGRAB: libc::c_ulong = 0x40044590;
 const UI_SET_EVBIT: libc::c_ulong = 0x40045564;
 const UI_SET_KEYBIT: libc::c_ulong = 0x40045565;
+const UI_SET_RELBIT: libc::c_ulong = 0x40045566;
 const UI_SET_ABSBIT: libc::c_ulong = 0x40045567;
 const UI_SET_MSCBIT: libc::c_ulong = 0x40045568;
 const UI_SET_PROPBIT: libc::c_ulong = 0x4004556e;
@@ -26,6 +27,19 @@ const UI_DEV_CREATE: libc::c_ulong = 0x5501;
 pub struct DeviceInfo {
     pub name: String,
     pub path: String,
+    /// Capability bitmaps from /proc (hex words), for mouse detection.
+    pub ev: String,
+    pub key: String,
+    pub rel: String,
+    pub abs: String,
+}
+
+/// Bitmap strings are space-separated hex words, last word = bits 0..63.
+fn has_bit(bitmap: &str, bit: usize) -> bool {
+    let words: Vec<&str> = bitmap.split_whitespace().collect();
+    let idx = words.len().saturating_sub(1 + bit / 64);
+    if words.is_empty() || bit / 64 >= words.len() { return false; }
+    u64::from_str_radix(words[idx], 16).map_or(false, |w| w >> (bit % 64) & 1 == 1)
 }
 
 /// Find input devices by capability: trackpads expose ABS_MT_POSITION_X,
@@ -38,8 +52,14 @@ pub fn list_devices() -> io::Result<Vec<DeviceInfo>> {
             .map(|s| s.trim_matches('"').to_string());
         let handler = block.lines().find_map(|l| l.strip_prefix("H: Handlers="))
             .and_then(|h| h.split_whitespace().find(|w| w.starts_with("event")).map(str::to_string));
+        let cap = |prefix: &str| block.lines()
+            .find_map(|l| l.strip_prefix(prefix)).unwrap_or("").trim().to_string();
         if let (Some(name), Some(ev)) = (name, handler) {
-            out.push(DeviceInfo { name, path: format!("/dev/input/{ev}") });
+            out.push(DeviceInfo {
+                name, path: format!("/dev/input/{ev}"),
+                ev: cap("B: EV="), key: cap("B: KEY="),
+                rel: cap("B: REL="), abs: cap("B: ABS="),
+            });
         }
     }
     Ok(out)
@@ -49,6 +69,23 @@ pub fn find_trackpad() -> io::Result<DeviceInfo> {
     list_devices()?.into_iter()
         .find(|d| d.name.to_lowercase().contains("touchpad") || d.name.to_lowercase().contains("trackpad"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no trackpad found"))
+}
+
+/// Relative mouse by capability: REL_X/Y + REL_WHEEL + BTN_LEFT, no
+/// ABS_MT (touchpad). Excludes virtual devices (zeiger/airpad/fenkvm)
+/// and touchpad PS/2 fallback companions (ELAN "... Mouse", REL=3,
+/// no wheel) — grabbing those would fight the trackpad stream.
+pub fn find_mouse() -> Option<DeviceInfo> {
+    list_devices().ok()?.into_iter().find(|d| {
+        let n = d.name.to_lowercase();
+        !n.contains("touchpad") && !n.contains("trackpad")
+            && !n.contains("virtual") && !n.contains("zeiger")
+            && !n.contains("airpad") && !n.contains("fenkvm")
+            && has_bit(&d.rel, 0) && has_bit(&d.rel, 1) // REL_X, REL_Y
+            && has_bit(&d.rel, 8) // REL_WHEEL
+            && has_bit(&d.key, 0x110) // BTN_LEFT
+            && !has_bit(&d.abs, 0x35) // no ABS_MT_POSITION_X
+    })
 }
 
 pub fn find_keyboard() -> io::Result<DeviceInfo> {
@@ -103,10 +140,12 @@ fn ioctl(fd: i32, req: libc::c_ulong, arg: libc::c_ulong) -> io::Result<()> {
 }
 
 impl Virtual {
-    fn base(name: &str) -> io::Result<Self> {
+    fn base(name: &str) -> io::Result<Self> { Self::base_ev(name, &[0, 1, 3, 4]) }
+
+    fn base_ev(name: &str, evs: &[u64]) -> io::Result<Self> {
         let file = OpenOptions::new().write(true).open("/dev/uinput")?;
         let fd = file.as_raw_fd();
-        for ev in [0u64, 1, 3, 4] { ioctl(fd, UI_SET_EVBIT, ev)?; } // SYN KEY ABS MSC
+        for &ev in evs { ioctl(fd, UI_SET_EVBIT, ev)?; }
         ioctl(fd, UI_SET_MSCBIT, 5)?; // MSC_TIMESTAMP
         ioctl(fd, UI_SET_MSCBIT, 4)?; // MSC_SCAN
         let mut setup = [0u8; 92];
@@ -143,6 +182,22 @@ impl Virtual {
             s[24..28].copy_from_slice(&resolution.to_le_bytes());
             let rc = unsafe { libc::ioctl(fd, UI_ABS_SETUP, s.as_ptr()) };
             if rc < 0 { return Err(io::Error::last_os_error()); }
+        }
+        ioctl(fd, UI_DEV_CREATE, 0)?;
+        Ok(dev)
+    }
+
+    pub fn mouse(name: &str) -> io::Result<Self> {
+        // SYN KEY REL MSC — no ABS, or libinput may classify oddly.
+        let dev = Self::base_ev(name, &[0, 1, 2, 4])?;
+        let fd = dev.file.as_raw_fd();
+        ioctl(fd, UI_SET_PROPBIT, 0)?; // INPUT_PROP_POINTER
+        for key in 0x110u64..=0x117 { // BTN_LEFT..BTN_TASK
+            ioctl(fd, UI_SET_KEYBIT, key)?;
+        }
+        // REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, hi-res wheels
+        for rel in [0u64, 1, 6, 8, 11, 12] {
+            ioctl(fd, UI_SET_RELBIT, rel)?;
         }
         ioctl(fd, UI_DEV_CREATE, 0)?;
         Ok(dev)
