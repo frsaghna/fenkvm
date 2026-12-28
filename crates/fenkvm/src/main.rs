@@ -202,6 +202,22 @@ fn main() {
             config::Config::load().audio_bitrate_kbps),
         Some("audio-client") => fenkvm_audio::client_output(
             fenkvm_proto::AUDIO_PORT, &config::Config::load().audio_output),
+        Some("mic-host") => fenkvm_audio::mic_host_auto(
+            fenkvm_proto::MIC_HELLO_PORT, fenkvm_proto::MIC_PORT),
+        Some("mic-client") => match args.get(2) {
+            Some(h) => {
+                let hello = UdpSocket::bind("0.0.0.0:0")
+                    .expect("bind mic hello socket");
+                let host = h.to_string();
+                std::thread::spawn(move || loop {
+                    let _ = hello.send_to(b"fenkvm mic hello",
+                        (host.as_str(), fenkvm_proto::MIC_HELLO_PORT));
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                });
+                fenkvm_audio::mic_client(h, fenkvm_proto::MIC_PORT)
+            }
+            None => usage(),
+        },
         Some("connect") => {
             let cfg = config::Config::load();
             let addr = args.get(2).map(String::as_str).unwrap_or_else(|| cfg.connect_addr());
@@ -473,18 +489,36 @@ unsafe extern "C" fn get_vaapi_format(
 
 fn connect(host: &str) -> std::io::Result<()> {
     let cfg = config::Config::load();
-    println!("fenkvm connect {host} (audio={} trackpad={} keyboard={} mouse={})",
-        cfg.audio_enabled, cfg.input_trackpad, cfg.input_keyboard, cfg.input_mouse);
+    println!("fenkvm connect {host} (audio={} mic={} trackpad={} keyboard={} mouse={})",
+        cfg.audio_enabled, cfg.audio_input_enabled,
+        cfg.input_trackpad, cfg.input_keyboard, cfg.input_mouse);
     let hello = UdpSocket::bind("0.0.0.0:0")?;
     hello.send_to(b"fenkvm hello", (host, fenkvm_proto::VIDEO_PORT + 1))?;
     hello.send_to(b"fenkvm hello", (host, fenkvm_proto::AUDIO_HELLO_PORT))?;
     // Audio heartbeat: host restores fenbox's real sink when these stop.
+    // Mic hello rides along only when audio input is enabled; host
+    // removes the fenkvm-mic virtual source when it stops.
     {
         let host = host.to_string();
+        let mic = cfg.audio_input_enabled;
+        if mic {
+            let _ = hello.send_to(b"fenkvm mic hello", (host.as_str(), fenkvm_proto::MIC_HELLO_PORT));
+        }
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let _ = hello.send_to(b"fenkvm hello", (host.as_str(), fenkvm_proto::AUDIO_HELLO_PORT));
             let _ = hello.send_to(b"fenkvm hello", (host.as_str(), fenkvm_proto::VIDEO_PORT + 1));
+            if mic {
+                let _ = hello.send_to(b"fenkvm mic hello", (host.as_str(), fenkvm_proto::MIC_HELLO_PORT));
+            }
+        });
+    }
+    if cfg.audio_input_enabled {
+        let host = host.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = fenkvm_audio::mic_client(&host, fenkvm_proto::MIC_PORT) {
+                eprintln!("mic client: {e}");
+            }
         });
     }
     if cfg.audio_enabled {

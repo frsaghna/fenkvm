@@ -40,6 +40,7 @@ fn install_host_services(exe: &str) -> io::Result<Vec<String>> {
         ("fenkvm-host", "fenkvm host receiver (input)", "host"),
         ("fenkvm-video", "fenkvm video host", "video-host auto"),
         ("fenkvm-audio", "fenkvm audio host", "audio-host"),
+        ("fenkvm-mic", "fenkvm mic host (virtual source)", "mic-host"),
     ];
     let mut names = Vec::new();
     for (name, desc, args) in units {
@@ -104,7 +105,7 @@ pub fn setup(args: &[String]) -> io::Result<()> {
             println!("  autostart services enabled: {}", names.join(", "));
         }
         println!("  firewall (host, run once with sudo):");
-        println!("    sudo ufw allow from 192.168.1.0/24 to any port 53321:53327 proto udp comment fenkvm-lan");
+        println!("    sudo ufw allow from 192.168.1.0/24 to any port 53321:53329 proto udp comment fenkvm-lan");
         println!("  headless output {} must exist for video (recreate after reboot):", cfg.headless_output);
         println!("    hyprctl output create headless {}", cfg.headless_output);
     } else {
@@ -123,13 +124,14 @@ pub fn status_lines() -> Vec<String> {
         format!("role: {}   via: {}   host: {}", cfg.role, cfg.connect_via, cfg.connect_addr()),
         format!("video: {} Mbps qp{} {}fps vsync={} fullscreen={}",
             cfg.bitrate_mbps, cfg.qp, cfg.fps, cfg.vsync, cfg.fullscreen),
-        format!("display: {} ({})   audio: {} -> {} @ {} kbps",
+        format!("display: {} ({})   audio: {} -> {} @ {} kbps   mic: {}",
             cfg.display_behavior, cfg.physical_output,
-            cfg.audio_enabled, cfg.audio_output, cfg.audio_bitrate_kbps),
+            cfg.audio_enabled, cfg.audio_output, cfg.audio_bitrate_kbps,
+            cfg.audio_input_enabled),
         format!("input: trackpad={} keyboard={} mouse={}   autostart={}",
             cfg.input_trackpad, cfg.input_keyboard, cfg.input_mouse, cfg.autostart),
     ];
-    for svc in ["fenkvm-host", "fenkvm-video", "fenkvm-audio"] {
+    for svc in ["fenkvm-host", "fenkvm-video", "fenkvm-audio", "fenkvm-mic"] {
         let out = Command::new("systemctl")
             .args(["--user", "is-active", &format!("{svc}.service")])
             .output();

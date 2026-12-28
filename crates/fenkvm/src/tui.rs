@@ -54,6 +54,7 @@ const FIELDS: &[Field] = &[
     Field { label: "Audio" },
     Field { label: "Audio output" },
     Field { label: "Audio bitrate kbps" },
+    Field { label: "Audio input" },
     Field { label: "Input trackpad" },
     Field { label: "Input keyboard" },
     Field { label: "Input mouse" },
@@ -74,10 +75,11 @@ fn value(cfg: &Config, idx: usize) -> String {
         9 => cfg.audio_enabled.to_string(),
         10 => cfg.audio_output.clone(),
         11 => cfg.audio_bitrate_kbps.to_string(),
-        12 => cfg.input_trackpad.to_string(),
-        13 => cfg.input_keyboard.to_string(),
-        14 => cfg.input_mouse.to_string(),
-        15 => cfg.autostart.to_string(),
+        12 => cfg.audio_input_enabled.to_string(),
+        13 => cfg.input_trackpad.to_string(),
+        14 => cfg.input_keyboard.to_string(),
+        15 => cfg.input_mouse.to_string(),
+        16 => cfg.autostart.to_string(),
         _ => String::new(),
     }
 }
@@ -104,10 +106,11 @@ fn adjust(cfg: &mut Config, idx: usize, dir: i32, sinks: &[String]) {
             cfg.audio_output = cycle(&cfg.audio_output, &opts, dir);
         }
         11 => cfg.audio_bitrate_kbps = (cfg.audio_bitrate_kbps as i32 + dir * 32).clamp(32, 256) as u32,
-        12 => cfg.input_trackpad = !cfg.input_trackpad,
-        13 => cfg.input_keyboard = !cfg.input_keyboard,
-        14 => cfg.input_mouse = !cfg.input_mouse,
-        15 => cfg.autostart = !cfg.autostart,
+        12 => cfg.audio_input_enabled = !cfg.audio_input_enabled,
+        13 => cfg.input_trackpad = !cfg.input_trackpad,
+        14 => cfg.input_keyboard = !cfg.input_keyboard,
+        15 => cfg.input_mouse = !cfg.input_mouse,
+        16 => cfg.autostart = !cfg.autostart,
         _ => {}
     }
 }
@@ -171,9 +174,10 @@ pub fn run() -> io::Result<TuiExit> {
                 9 => "host audio to client speakers",
                 10 => "client audio output device",
                 11 => "opus audio bitrate, 128 plenty",
-                12 => "raw trackpad stream, gestures native",
-                13 => "raw keyboard stream, Fn keys included",
-                14 => "relative mouse stream if a mouse is plugged in",
+                12 => "mic to host as fenkvm-mic source, off by default, headphones avoid echo",
+                13 => "raw trackpad stream, gestures native",
+                14 => "raw keyboard stream, Fn keys included",
+                15 => "relative mouse stream if a mouse is plugged in",
                 _ => "host services start with graphical session",
             };
             let help = Paragraph::new(format!(

@@ -30,7 +30,6 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SAMPLE_RATE: i32 = 48000;
 pub const CHANNELS: i32 = 2;
 pub const FRAME_SAMPLES: usize = 480; // 10 ms
-const FRAME_BYTES: usize = FRAME_SAMPLES * CHANNELS as usize * 2;
 const MAX_PACKET: usize = 1500;
 
 #[link(name = "opus")]
@@ -158,16 +157,32 @@ pub fn host_stream(addr: &str, port: u16, generation: Arc<AtomicU64>, my_gen: u6
 }
 
 pub fn host_stream_bitrate(addr: &str, port: u16, generation: Arc<AtomicU64>, my_gen: u64, bitrate_kbps: u32) -> io::Result<()> {
-    let monitor = NULL_SINK.to_string();
-    println!("fenkvm audio host capturing {monitor} -> {addr}:{port}");
+    println!("fenkvm audio host capturing {NULL_SINK} -> {addr}:{port}");
+    capture_encode(addr, port, CHANNELS, bitrate_kbps, NULL_SINK, true,
+        Some((generation, my_gen)))
+}
+
+/// Capture `target` with pw-record, Opus-encode, send seq+payload
+/// datagrams. capture_sink=true records a sink's monitor (host
+/// audio); false records a real source (client mic) — never a
+/// monitor, so forwarded host audio cannot loop back into the mic.
+fn capture_encode(addr: &str, port: u16, channels: i32, bitrate_kbps: u32,
+                  target: &str, capture_sink: bool,
+                  generation: Option<(Arc<AtomicU64>, u64)>) -> io::Result<()> {
+    let channels_s = channels.to_string();
+    let mut rec_args = vec![
+        "--raw", "--rate", "48000", "--channels", &channels_s,
+        "--format", "s16", "--latency", "50ms", "--target", target,
+    ];
+    if capture_sink {
+        rec_args.push("-P");
+        rec_args.push("{ stream.capture.sink=true }");
+    }
+    rec_args.push("-");
     let mut cmd = Command::new("pw-record");
     runtime_env(&mut cmd);
     let mut child: Child = cmd
-        .args([
-            "--raw", "--rate", "48000", "--channels", "2",
-            "--format", "s16", "--latency", "50ms",
-            "--target", &monitor, "-P", "{ stream.capture.sink=true }", "-",
-        ])
+        .args(&rec_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -175,7 +190,7 @@ pub fn host_stream_bitrate(addr: &str, port: u16, generation: Arc<AtomicU64>, my
     let sock = UdpSocket::bind("0.0.0.0:0")?;
     let mut enc_err = 0i32;
     let enc = unsafe {
-        opus_encoder_create(SAMPLE_RATE, CHANNELS, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &mut enc_err)
+        opus_encoder_create(SAMPLE_RATE, channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &mut enc_err)
     };
     if enc.is_null() || enc_err != 0 {
         let _ = child.kill();
@@ -187,13 +202,15 @@ pub fn host_stream_bitrate(addr: &str, port: u16, generation: Arc<AtomicU64>, my
         opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC_REQUEST, 1i32);
         opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5i32);
     }
-    let mut pcm = vec![0u8; FRAME_BYTES];
+    let mut pcm = vec![0u8; FRAME_SAMPLES * channels as usize * 2];
     let mut packet = vec![0u8; 4 + MAX_PACKET];
     let mut seq: u32 = 0;
     let result = (|| -> io::Result<()> {
         loop {
-            if generation.load(Ordering::Relaxed) != my_gen {
-                return Ok(());
+            if let Some((generation, my_gen)) = &generation {
+                if generation.load(Ordering::Relaxed) != *my_gen {
+                    return Ok(());
+                }
             }
             stdout.read_exact(&mut pcm)?;
             let samples: Vec<i16> = pcm
@@ -302,12 +319,21 @@ pub fn client(port: u16) -> io::Result<()> {
 }
 
 pub fn client_output(port: u16, output: &str) -> io::Result<()> {
+    decode_play(port, output, CHANNELS, None)
+}
+
+/// Receive seq+Opus datagrams, decode, play via pw-play into
+/// `output` sink ("default" or a sink name). With a generation,
+/// returns when it changes (session teardown kills pw-play).
+fn decode_play(port: u16, output: &str, channels: i32,
+               generation: Option<(Arc<AtomicU64>, u64)>) -> io::Result<()> {
     let sock = UdpSocket::bind(("0.0.0.0", port))?;
     sock.set_read_timeout(Some(std::time::Duration::from_millis(5)))?;
+    let channels_s = channels.to_string();
     let mut cmd = Command::new("pw-play");
     runtime_env(&mut cmd);
     let mut play_args = vec![
-        "--raw", "--rate", "48000", "--channels", "2",
+        "--raw", "--rate", "48000", "--channels", &channels_s,
         "--format", "s16", "--latency", "80ms",
     ];
     if output != "default" && !output.is_empty() {
@@ -322,18 +348,23 @@ pub fn client_output(port: u16, output: &str) -> io::Result<()> {
         .spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     let mut dec_err = 0i32;
-    let dec = unsafe { opus_decoder_create(SAMPLE_RATE, CHANNELS, &mut dec_err) };
+    let dec = unsafe { opus_decoder_create(SAMPLE_RATE, channels, &mut dec_err) };
     if dec.is_null() || dec_err != 0 {
         let _ = child.kill();
         return Err(err("opus_decoder_create"));
     }
-    println!("fenkvm audio client listening {port} (opus)");
+    println!("fenkvm audio decode listening {port} (opus, {channels}ch -> {output})");
     let mut buf = [0u8; 4 + MAX_PACKET];
     let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut expected: Option<u32> = None;
-    let mut pcm = vec![0i16; FRAME_SAMPLES * CHANNELS as usize];
+    let mut pcm = vec![0i16; FRAME_SAMPLES * channels as usize];
     let result = (|| -> io::Result<()> {
         loop {
+            if let Some((generation, my_gen)) = &generation {
+                if generation.load(Ordering::Relaxed) != *my_gen {
+                    return Ok(());
+                }
+            }
             match sock.recv_from(&mut buf) {
                 Ok((n, _)) if n > 4 => {
                     let seq = u32::from_le_bytes(buf[..4].try_into().unwrap());
@@ -363,12 +394,12 @@ pub fn client_output(port: u16, output: &str) -> io::Result<()> {
                             pcm.as_mut_ptr(), FRAME_SAMPLES as i32, 0)
                     };
                     if n > 0 {
-                        write_pcm(&mut stdin, &pcm[..n as usize * CHANNELS as usize])?;
+                        write_pcm(&mut stdin, &pcm[..n as usize * channels as usize])?;
                     }
                     expected = Some(exp.wrapping_add(1));
                 } else if pending.len() > 4 {
                     // Gap: packet-loss concealment frame.
-                    let silence = vec![0i16; FRAME_SAMPLES * CHANNELS as usize];
+                    let silence = vec![0i16; FRAME_SAMPLES * channels as usize];
                     write_pcm(&mut stdin, &silence)?;
                     expected = Some(exp.wrapping_add(1));
                 } else {
@@ -385,6 +416,7 @@ pub fn client_output(port: u16, output: &str) -> io::Result<()> {
     })();
     unsafe { opus_decoder_destroy(dec) };
     let _ = child.kill();
+    let _ = child.wait();
     result
 }
 
@@ -394,4 +426,170 @@ fn write_pcm(w: &mut impl Write, samples: &[i16]) -> io::Result<()> {
         bytes.extend_from_slice(&s.to_le_bytes());
     }
     w.write_all(&bytes)
+}
+
+// ----------------------------------------------------------------
+// Mic forwarding (reverse direction): client mic -> Opus -> host
+// virtual source `fenkvm-mic` that host apps can select.
+//
+// Feedback safety: client captures the real default *source*
+// (never a .monitor), host plays into a dedicated null sink
+// `fenkvm-mic-sink` that is NOT the default sink and NOT routed
+// anywhere audible; a remap-source exposes its monitor as the
+// selectable `fenkvm-mic` source. It is deliberately not made
+// the default source, so host apps only hear the mic when the
+// user picks it — and an app echoing mic into the fenkvm-audio
+// stream (which the client plays on speakers) stays opt-in.
+// Hello heartbeat like audio: 6 s silence unloads both modules.
+
+pub const MIC_SINK: &str = "fenkvm-mic-sink";
+pub const MIC_SOURCE: &str = "fenkvm-mic";
+const MIC_CHANNELS: i32 = 1;
+const MIC_BITRATE_KBPS: u32 = 64;
+
+/// (id, name) pairs from `pactl list <kind> short`.
+fn pactl_list(kind: &str) -> Vec<(String, String)> {
+    pactl(&["list", kind, "short"])
+        .map(|out| {
+            out.lines()
+                .filter_map(|l| {
+                    let mut f = l.split('\t');
+                    Some((f.next()?.to_string(), f.next()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Module id whose argument contains `needle` (crash leftovers).
+fn find_module(needle: &str) -> Option<String> {
+    pactl(&["list", "modules", "short"]).ok().and_then(|out| {
+        out.lines().find_map(|l| {
+            let mut f = l.split('\t');
+            let id = f.next()?;
+            let _name = f.next()?;
+            let arg = f.next().unwrap_or("");
+            arg.contains(needle).then(|| id.to_string())
+        })
+    })
+}
+
+struct MicSource {
+    sink_module: Option<String>,
+    remap_module: Option<String>,
+}
+
+/// Load null sink + remap source so apps see `fenkvm-mic`.
+fn create_mic_source() -> io::Result<MicSource> {
+    let sink_module = if pactl_list("sinks").iter().any(|(_, n)| n == MIC_SINK) {
+        find_module(&format!("sink_name={MIC_SINK}"))
+    } else {
+        Some(pactl(&[
+            "load-module", "module-null-sink",
+            &format!("sink_name={MIC_SINK}"),
+            "sink_properties=device.description=fenkvm-mic-sink",
+        ])?)
+    };
+    let remap_module = if pactl_list("sources").iter().any(|(_, n)| n == MIC_SOURCE) {
+        find_module(&format!("source_name={MIC_SOURCE}"))
+    } else {
+        Some(pactl(&[
+            "load-module", "module-remap-source",
+            &format!("master={MIC_SINK}.monitor"),
+            &format!("source_name={MIC_SOURCE}"),
+            "source_properties=device.description=fenkvm-mic",
+        ])?)
+    };
+    println!("fenkvm mic host virtual source {MIC_SOURCE} ready (select it in apps)");
+    Ok(MicSource { sink_module, remap_module })
+}
+
+fn destroy_mic_source(mic: MicSource) {
+    // Remap first, then the sink it monitors.
+    if let Some(m) = mic.remap_module {
+        let _ = pactl(&["unload-module", &m]);
+    }
+    if let Some(m) = mic.sink_module {
+        let _ = pactl(&["unload-module", &m]);
+    }
+    println!("fenkvm mic host virtual source removed");
+}
+
+struct MicSession {
+    ip: String,
+    last_hello: Instant,
+    source: MicSource,
+}
+
+/// Mic host: hello creates the virtual source and starts the
+/// Opus receiver; heartbeats keep it, 6 s silence removes it.
+pub fn mic_host_auto(hello_port: u16, mic_port: u16) -> io::Result<()> {
+    let sock = UdpSocket::bind(("0.0.0.0", hello_port))?;
+    println!("fenkvm mic host waiting for hello on {hello_port}");
+    let generation = Arc::new(AtomicU64::new(0));
+    let session: Arc<Mutex<Option<MicSession>>> = Arc::new(Mutex::new(None));
+
+    {
+        let generation = generation.clone();
+        let session = session.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let expired = {
+                let mut guard = session.lock().unwrap();
+                match guard.as_ref() {
+                    Some(s) if s.last_hello.elapsed() > HEARTBEAT_TIMEOUT => guard.take(),
+                    _ => None,
+                }
+            };
+            if let Some(s) = expired {
+                generation.fetch_add(1, Ordering::Relaxed);
+                destroy_mic_source(s.source);
+            }
+        });
+    }
+
+    let mut buf = [0u8; 64];
+    loop {
+        let (_, from) = sock.recv_from(&mut buf)?;
+        let ip = from.ip().to_string();
+        let mut guard = session.lock().unwrap();
+        if let Some(s) = guard.as_mut() {
+            if s.ip == ip {
+                s.last_hello = Instant::now();
+                continue;
+            }
+            let old = guard.take().unwrap();
+            generation.fetch_add(1, Ordering::Relaxed);
+            destroy_mic_source(old.source);
+        }
+        let source = match create_mic_source() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("fenkvm mic host create source: {e}");
+                continue;
+            }
+        };
+        *guard = Some(MicSession { ip, last_hello: Instant::now(), source });
+        drop(guard);
+        let my_gen = generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen = generation.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = decode_play(mic_port, MIC_SINK, MIC_CHANNELS, Some((gen, my_gen))) {
+                eprintln!("fenkvm mic host receiver: {e}");
+            }
+        });
+    }
+}
+
+/// Mic client: capture the real default source (mic), Opus mono,
+/// stream to host. Refuses monitor sources (feedback loop).
+pub fn mic_client(host: &str, mic_port: u16) -> io::Result<()> {
+    let source = pactl(&["get-default-source"])?;
+    if source.ends_with(".monitor") || source.starts_with("fenkvm") {
+        return Err(err(&format!(
+            "default source {source} is a monitor/virtual source, refusing mic capture (feedback)")));
+    }
+    println!("fenkvm mic client capturing {source} -> {host}:{mic_port}");
+    capture_encode(host, mic_port, MIC_CHANNELS, MIC_BITRATE_KBPS,
+        &source, false, None)
 }

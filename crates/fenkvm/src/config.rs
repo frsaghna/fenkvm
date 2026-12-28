@@ -22,6 +22,7 @@ pub struct Config {
     pub audio_enabled: bool,
     pub audio_output: String,    // "default" or PipeWire sink name
     pub audio_bitrate_kbps: u32,
+    pub audio_input_enabled: bool, // mic forwarding, default off
     pub input_trackpad: bool,
     pub input_keyboard: bool,
     pub input_mouse: bool,
@@ -46,6 +47,7 @@ impl Default for Config {
             audio_enabled: true,
             audio_output: "default".into(),
             audio_bitrate_kbps: 128,
+            audio_input_enabled: false,
             input_trackpad: true,
             input_keyboard: true,
             input_mouse: true,
@@ -96,6 +98,7 @@ impl Config {
                 "audio_enabled" => self.audio_enabled = value == "true",
                 "audio_output" => self.audio_output = value.into(),
                 "audio_bitrate_kbps" => self.audio_bitrate_kbps = value.parse().unwrap_or(self.audio_bitrate_kbps),
+                "audio_input_enabled" => self.audio_input_enabled = value == "true",
                 "input_trackpad" => self.input_trackpad = value == "true",
                 "input_keyboard" => self.input_keyboard = value == "true",
                 "input_mouse" => self.input_mouse = value == "true",
@@ -140,6 +143,7 @@ headless_output = \"{headless}\"\n\
 audio_enabled = {audio}\n\
 audio_output = \"{audio_output}\"  # default or PipeWire sink name (client)\n\
 audio_bitrate_kbps = {audio_bitrate}\n\
+audio_input_enabled = {audio_input}  # client mic -> host virtual source fenkvm-mic\n\
 \n\
 [input]\n\
 input_trackpad = {trackpad}\n\
@@ -153,7 +157,7 @@ input_mouse = {mouse}\n",
             display = self.display_behavior,
             physical = self.physical_output, headless = self.headless_output,
             audio = self.audio_enabled, audio_output = self.audio_output,
-            audio_bitrate = self.audio_bitrate_kbps,
+            audio_bitrate = self.audio_bitrate_kbps, audio_input = self.audio_input_enabled,
             trackpad = self.input_trackpad, keyboard = self.input_keyboard, mouse = self.input_mouse,
         )
     }
