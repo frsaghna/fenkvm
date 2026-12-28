@@ -1,3 +1,5 @@
+mod egl_presenter;
+
 use fenkvm_input::{find_keyboard, find_trackpad, list_devices, Grabbed, Virtual};
 use fenkvm_proto::{Event, KEYBOARD_PORT, TRACKPAD_PORT};
 use std::net::UdpSocket;
@@ -191,62 +193,120 @@ fn video_client() -> std::io::Result<()> {
         (*ctx).hw_device_ctx = av_buffer_ref(hw_ctx);
         (*ctx).get_format = Some(get_vaapi_format);
         (*ctx).thread_count = 1;
+        // Surfaces held by presenter/compositor cannot be reused.
+        (*ctx).extra_hw_frames = 8;
         if avcodec_open2(ctx, codec, std::ptr::null_mut()) < 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::Other, "codec open"));
         }
     }
-    let sdl = sdl2::init().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    let video = sdl.video().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     let (w, h) = (1920u32, 1080u32);
-    let window = video.window("fenkvm", w, h)
-        .position_centered().resizable().build()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let mut canvas = window.into_canvas().accelerated().build()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let creator = canvas.texture_creator();
-    let mut texture = creator.create_texture_streaming(
-        sdl2::pixels::PixelFormatEnum::NV12, w, h)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let mut events = sdl.event_pump()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    // EGLImage DMA-BUF presenter first (zero-copy); SDL NV12 upload
+    // remains as fallback when EGL import is unavailable.
+    enum Presenter {
+        Egl(egl_presenter::EglPresenter),
+        Sdl {
+            canvas: sdl2::render::Canvas<sdl2::video::Window>,
+            texture: sdl2::render::Texture<'static>,
+            events: sdl2::EventPump,
+            // Texture borrows creator; leaked creator keeps it valid
+            // for process lifetime (hard _exit on release anyway).
+            _creator: Box<sdl2::render::TextureCreator<sdl2::video::WindowContext>>,
+        },
+    }
+    let mut presenter = match egl_presenter::EglPresenter::new(w, h) {
+        Ok(p) => {
+            println!("fenkvm presenter: EGLImage DMA-BUF (zero-copy)");
+            Presenter::Egl(p)
+        }
+        Err(e) => {
+            eprintln!("EGL presenter unavailable ({e}), SDL fallback");
+            sdl2::hint::set("SDL_RENDER_SCALE_QUALITY", "linear");
+            let sdl = sdl2::init().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let video = sdl.video().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let window = video.window("fenkvm", w, h)
+                .position_centered().resizable().build()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            let canvas = window.into_canvas().accelerated().build()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+            let creator = Box::new(canvas.texture_creator());
+            let texture = unsafe {
+                let creator_ref: &'static sdl2::render::TextureCreator<sdl2::video::WindowContext> =
+                    &*(&*creator as *const _);
+                creator_ref.create_texture_streaming(sdl2::pixels::PixelFormatEnum::NV12, w, h)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
+            };
+            let events = sdl.event_pump()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            Presenter::Sdl { canvas, texture, events, _creator: creator }
+        }
+    };
     println!("fenkvm video client listening {} (vaapi)", fenkvm_proto::VIDEO_PORT);
     let packet = unsafe { av_packet_alloc() };
     let frame = unsafe { av_frame_alloc() };
     let sw_frame = unsafe { av_frame_alloc() };
+    // Previous decoded frame kept alive one extra present: its
+    // surface may still be sampled after swap.
+    let mut prev_frame: *mut AVFrame = std::ptr::null_mut();
     loop {
-        for event in events.poll_iter() {
-            if matches!(event, sdl2::event::Event::Quit { .. }) { return Ok(()); }
+        match &mut presenter {
+            Presenter::Egl(p) => {
+                if !p.pump() { return Ok(()); }
+            }
+            Presenter::Sdl { events, .. } => {
+                for event in events.poll_iter() {
+                    if matches!(event, sdl2::event::Event::Quit { .. }) { return Ok(()); }
+                }
+            }
         }
-        let data = rx.recv()
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver"))?;
+        let data = match rx.recv_timeout(std::time::Duration::from_millis(8)) {
+            Ok(d) => d,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver")),
+        };
         unsafe {
             av_packet_unref(packet);
             if av_new_packet(packet, data.len() as i32) < 0 { continue; }
             std::ptr::copy_nonoverlapping(data.as_ptr(), (*packet).data, data.len());
             if avcodec_send_packet(ctx, packet) < 0 { continue; }
             while avcodec_receive_frame(ctx, frame) == 0 {
-                av_frame_unref(sw_frame);
-                (*sw_frame).format = AVPixelFormat::AV_PIX_FMT_NV12 as i32;
-                if av_hwframe_transfer_data(sw_frame, frame, 0) < 0 { continue; }
-                let stride = (*sw_frame).linesize[0] as usize;
-                let y_size = stride * h as usize;
-                let uv_stride = (*sw_frame).linesize[1] as usize;
-                let mut buf = vec![0u8; (w * h * 3 / 2) as usize];
-                for row in 0..h as usize {
-                    let src = (*sw_frame).data[0].add(row * stride);
-                    std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(row * w as usize), w as usize);
+                let fw = (*frame).width as u32;
+                let fh = (*frame).height as u32;
+                let presented = match &mut presenter {
+                    Presenter::Egl(p) => p.present(frame, fw, fh).is_ok(),
+                    Presenter::Sdl { .. } => false,
+                };
+                if presented {
+                    if !prev_frame.is_null() {
+                        av_frame_free(&mut prev_frame);
+                    }
+                    prev_frame = av_frame_clone(frame);
+                    continue;
                 }
-                for row in 0..(h / 2) as usize {
-                    let src = (*sw_frame).data[1].add(row * uv_stride);
-                    std::ptr::copy_nonoverlapping(src,
-                        buf.as_mut_ptr().add((w * h) as usize + row * w as usize), w as usize);
+                // SDL fallback path (also used if EGL present fails).
+                if let Presenter::Sdl { canvas, texture, .. } = &mut presenter {
+                    av_frame_unref(sw_frame);
+                    (*sw_frame).format = AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+                    if av_hwframe_transfer_data(sw_frame, frame, 0) < 0 { continue; }
+                    let stride = (*sw_frame).linesize[0] as usize;
+                    let uv_stride = (*sw_frame).linesize[1] as usize;
+                    let mut buf = vec![0u8; (w * h * 3 / 2) as usize];
+                    for row in 0..h as usize {
+                        let src = (*sw_frame).data[0].add(row * stride);
+                        std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(row * w as usize), w as usize);
+                    }
+                    for row in 0..(h / 2) as usize {
+                        let src = (*sw_frame).data[1].add(row * uv_stride);
+                        std::ptr::copy_nonoverlapping(src,
+                            buf.as_mut_ptr().add((w * h) as usize + row * w as usize), w as usize);
+                    }
+                    texture.update(None, &buf, w as usize)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    canvas.copy(texture, None, None)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    canvas.present();
+                } else {
+                    eprintln!("EGL present failed, frame dropped");
                 }
-                let _ = y_size;
-                texture.update(None, &buf, w as usize)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                canvas.copy(&texture, None, None)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                canvas.present();
             }
         }
     }
