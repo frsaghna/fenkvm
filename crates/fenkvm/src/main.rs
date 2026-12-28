@@ -144,24 +144,59 @@ fn main() {
     }
 }
 
+fn workspace_rules(monitor: &str) {
+    let lua = format!("for i=1,9 do hl.workspace_rule({{workspace=tostring(i), monitor=\"{monitor}\"}}) end");
+    let _ = std::process::Command::new("hyprctl").args(["eval", &lua]).spawn();
+}
+
+fn dpms(action: &str) {
+    let _ = std::process::Command::new("hyprctl")
+        .args(["dispatch", &format!("hl.dsp.dpms({{ action = \"{action}\", monitor = \"HDMI-A-1\" }})")])
+        .spawn();
+}
+
 fn video_host(addr: &str) -> std::io::Result<()> {
     if addr == "auto" {
         // Wait for a client hello so autostart needs no fixed IP.
+        // Client re-sends hello every 2s as heartbeat; watchdog
+        // thread turns physical panel off while heartbeats arrive
+        // and back on after 6s silence (release or client crash).
         let sock = UdpSocket::bind(("0.0.0.0", fenkvm_proto::VIDEO_PORT + 1))?;
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
         println!("fenkvm video host waiting for hello on {}", fenkvm_proto::VIDEO_PORT + 1);
-        let mut buf = [0u8; 64];
-        loop {
-            let (_, from) = sock.recv_from(&mut buf)?;
-            let ip = from.ip().to_string();
-            println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
-            // Physical panel off while streaming headless.
-            let _ = std::process::Command::new("hyprctl")
-                .args(["dispatch", "dpms", "off", "HDMI-A-1"])
-                .spawn();
-            // Stream until capture ends or next hello restarts us
-            // via service restart; each hello gets fresh SPS.
-            let _ = fenkvm_video::Host::start()?.run(&ip, fenkvm_proto::VIDEO_PORT);
-        }
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let mut last: Option<std::time::Instant> = None;
+            let mut panel_off = false;
+            loop {
+                match sock.recv_from(&mut buf) {
+                    Ok((_, from)) => {
+                        last = Some(std::time::Instant::now());
+                        if !panel_off {
+                            workspace_rules("FENKVM1080"); let _ = std::process::Command::new("hyprctl").args(["eval", "hl.dispatch(hl.dsp.focus({monitor=\"FENKVM1080\"}))"]).spawn(); let _ = std::process::Command::new("hyprctl").args(["eval", "hl.monitor({output=\"HDMI-A-1\", disabled=true})"]).spawn();
+                            panel_off = true;
+                            println!("fenkvm video host panel off");
+                        }
+                        let _ = tx.send(from.ip().to_string());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {
+                        if panel_off
+                            && last.map_or(false, |t| t.elapsed() > std::time::Duration::from_secs(6))
+                        {
+                            let _ = std::process::Command::new("hyprctl").args(["eval", "hl.monitor({output=\"HDMI-A-1\", mode=\"1600x900@60\", position=\"0x0\", scale=1, disabled=false})"]).spawn(); workspace_rules("HDMI-A-1");
+                            panel_off = false;
+                            println!("fenkvm video host panel on (heartbeat timeout)");
+                        }
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_secs(1)),
+                }
+            }
+        });
+        let ip = rx.recv().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+        println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
+        return fenkvm_video::Host::start()?.run(&ip, fenkvm_proto::VIDEO_PORT);
     }
     println!("fenkvm video host -> {addr}:{}", fenkvm_proto::VIDEO_PORT);
     fenkvm_video::Host::start()?.run(addr, fenkvm_proto::VIDEO_PORT)
@@ -344,6 +379,7 @@ fn connect(host: &str) -> std::io::Result<()> {
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let _ = hello.send_to(b"fenkvm hello", (host.as_str(), fenkvm_proto::AUDIO_HELLO_PORT));
+            let _ = hello.send_to(b"fenkvm hello", (host.as_str(), fenkvm_proto::VIDEO_PORT + 1));
         });
     }
     std::thread::spawn(|| {
