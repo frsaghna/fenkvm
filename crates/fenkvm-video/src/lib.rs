@@ -25,9 +25,9 @@ impl Host {
     pub fn start() -> io::Result<Self> {
         let child = Command::new("wf-recorder")
             .args([
-                "-r", "60", "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
-                "-p", "g=30", "-p", "bf=0", "-p", "qp=22",
-                "-p", "b=15M", "-p", "maxrate=15M", "-p", "bufsize=7M",
+                "-D", "-o", "FENKVM1080", "-r", "60", "-c", "h264_vaapi", "-d", "/dev/dri/renderD128",
+                "-p", "g=30", "-p", "bf=0", "-p", "qp=18",
+                "-p", "b=25M", "-p", "maxrate=25M", "-p", "bufsize=12M",
                 "-m", "h264", "-f", "pipe:1",
             ])
             .stdout(Stdio::piped())

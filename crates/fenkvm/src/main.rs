@@ -103,7 +103,8 @@ fn client(host: &str) -> std::io::Result<()> {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn();
-            std::process::exit(0);
+            // Hard exit: SDL/VAAPI teardown races crash on release.
+            unsafe { libc::_exit(0) }
         }
         Event::encode_batch(&events, &mut wire);
         sock.send_to(&wire, (host, KEYBOARD_PORT))?;
@@ -144,10 +145,14 @@ fn video_host(addr: &str) -> std::io::Result<()> {
         let sock = UdpSocket::bind(("0.0.0.0", fenkvm_proto::VIDEO_PORT + 1))?;
         println!("fenkvm video host waiting for hello on {}", fenkvm_proto::VIDEO_PORT + 1);
         let mut buf = [0u8; 64];
-        let (_, from) = sock.recv_from(&mut buf)?;
-        let ip = from.ip().to_string();
-        println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
-        return fenkvm_video::Host::start()?.run(&ip, fenkvm_proto::VIDEO_PORT);
+        loop {
+            let (_, from) = sock.recv_from(&mut buf)?;
+            let ip = from.ip().to_string();
+            println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
+            // Stream until capture ends or next hello restarts us
+            // via service restart; each hello gets fresh SPS.
+            let _ = fenkvm_video::Host::start()?.run(&ip, fenkvm_proto::VIDEO_PORT);
+        }
     }
     println!("fenkvm video host -> {addr}:{}", fenkvm_proto::VIDEO_PORT);
     fenkvm_video::Host::start()?.run(addr, fenkvm_proto::VIDEO_PORT)
@@ -156,8 +161,9 @@ fn video_host(addr: &str) -> std::io::Result<()> {
 fn video_client() -> std::io::Result<()> {
     use ffmpeg_next::sys::*;
     use std::ffi::CString;
+    unsafe { ffmpeg_next::sys::av_log_set_level(ffmpeg_next::sys::AV_LOG_QUIET) };
     ffmpeg_next::init().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     std::thread::spawn(move || {
         let mut receiver = match fenkvm_video::Receiver::bind(fenkvm_proto::VIDEO_PORT) {
             Ok(r) => r,
@@ -165,7 +171,7 @@ fn video_client() -> std::io::Result<()> {
         };
         loop {
             match receiver.next_frame() {
-                Ok(frame) => { let _ = tx.try_send(frame); }
+                Ok(frame) => { let _ = tx.send(frame); }
                 Err(_) => return,
             }
         }
@@ -191,11 +197,11 @@ fn video_client() -> std::io::Result<()> {
     }
     let sdl = sdl2::init().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     let video = sdl.video().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    let (w, h) = (1600u32, 900u32);
+    let (w, h) = (1920u32, 1080u32);
     let window = video.window("fenkvm", w, h)
         .position_centered().resizable().build()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let mut canvas = window.into_canvas().accelerated().present_vsync().build()
+    let mut canvas = window.into_canvas().accelerated().build()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let creator = canvas.texture_creator();
     let mut texture = creator.create_texture_streaming(
