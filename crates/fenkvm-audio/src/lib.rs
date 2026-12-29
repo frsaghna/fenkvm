@@ -25,12 +25,16 @@ use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::net::UdpSocket;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const NULL_SINK: &str = "fenkvm-audio";
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(6);
+/// Monotonic across capture respawns (output switch back to
+/// client, session restart): resetting seq to 0 made the client
+/// drop every frame as "late" against its old expected seq.
+static SEQ: AtomicU32 = AtomicU32::new(1_000_000_000);
 
 pub const SAMPLE_RATE: i32 = 48000;
 pub const CHANNELS: i32 = 2;
@@ -209,7 +213,6 @@ fn capture_encode(addr: &str, port: u16, channels: i32, bitrate_kbps: u32,
     }
     let mut pcm = vec![0u8; FRAME_SAMPLES * channels as usize * 2];
     let mut packet = vec![0u8; 4 + MAX_PACKET];
-    let mut seq: u32 = 0;
     let result = (|| -> io::Result<()> {
         loop {
             if let Some((generation, my_gen)) = &generation {
@@ -236,8 +239,8 @@ fn capture_encode(addr: &str, port: u16, channels: i32, bitrate_kbps: u32,
             if n < 0 {
                 return Err(err("opus_encode"));
             }
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
             packet[..4].copy_from_slice(&seq.to_le_bytes());
-            seq = seq.wrapping_add(1);
             let _ = sock.send_to(&packet[..4 + n as usize], (addr, port));
         }
     })();
@@ -420,6 +423,7 @@ fn decode_play(port: u16, output: &str, channels: i32,
     let mut buf = [0u8; 4 + MAX_PACKET];
     let mut pending: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut expected: Option<u32> = None;
+    let mut last_played = Instant::now();
     let mut pcm = vec![0i16; FRAME_SAMPLES * channels as usize];
     let result = (|| -> io::Result<()> {
         loop {
@@ -432,6 +436,15 @@ fn decode_play(port: u16, output: &str, channels: i32,
                 Ok((n, _)) if n > 4 => {
                     let seq = u32::from_le_bytes(buf[..4].try_into().unwrap());
                     if expected.is_none() {
+                        expected = Some(seq);
+                    }
+                    // Stream restarted with seq reset (host service
+                    // restart): seq far behind expected after a
+                    // silence gap is a new stream, not a late frame.
+                    let behind = expected.unwrap().wrapping_sub(seq);
+                    if behind > 100 && behind < 0x8000_0000
+                        && last_played.elapsed() > Duration::from_millis(300) {
+                        pending.clear();
                         expected = Some(seq);
                     }
                     // Drop late frames already played past.
@@ -460,6 +473,7 @@ fn decode_play(port: u16, output: &str, channels: i32,
                         write_pcm(&mut stdin, &pcm[..n as usize * channels as usize])?;
                     }
                     expected = Some(exp.wrapping_add(1));
+                    last_played = Instant::now();
                 } else if pending.len() > 4 {
                     // Gap: packet-loss concealment frame.
                     let silence = vec![0i16; FRAME_SAMPLES * channels as usize];
