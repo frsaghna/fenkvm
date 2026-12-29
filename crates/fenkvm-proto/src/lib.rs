@@ -36,3 +36,71 @@ impl Event {
         })
     }
 }
+
+/// Client -> host video feedback, sent every second on the hello
+/// port (VIDEO_PORT + 1) alongside heartbeats. Host adapts encoder
+/// bitrate when auto bitrate is on (client flag or host config).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Feedback {
+    pub auto: bool,
+    pub loss_permille: u16,       // frames never completed / expected
+    pub incomplete_permille: u16, // partial frames discarded / expected
+    pub jitter_ms: f32,           // frame-interval deviation EMA
+    pub fps: f32,                 // completed frames per second
+    pub recv_kbps: u32,
+}
+
+impl Feedback {
+    pub const MAGIC: &'static [u8; 4] = b"FKB1";
+
+    pub fn encode(&self) -> [u8; 17] {
+        let mut out = [0u8; 17];
+        out[0..4].copy_from_slice(Self::MAGIC);
+        out[4] = self.auto as u8;
+        out[5..7].copy_from_slice(&self.loss_permille.to_le_bytes());
+        out[7..9].copy_from_slice(&self.incomplete_permille.to_le_bytes());
+        out[9..11].copy_from_slice(&((self.jitter_ms * 10.0) as u16).to_le_bytes());
+        out[11..13].copy_from_slice(&((self.fps * 10.0) as u16).to_le_bytes());
+        out[13..17].copy_from_slice(&self.recv_kbps.to_le_bytes());
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() < 17 || &data[0..4] != Self::MAGIC {
+            return None;
+        }
+        Some(Self {
+            auto: data[4] != 0,
+            loss_permille: u16::from_le_bytes(data[5..7].try_into().ok()?),
+            incomplete_permille: u16::from_le_bytes(data[7..9].try_into().ok()?),
+            jitter_ms: u16::from_le_bytes(data[9..11].try_into().ok()?) as f32 / 10.0,
+            fps: u16::from_le_bytes(data[11..13].try_into().ok()?) as f32 / 10.0,
+            recv_kbps: u32::from_le_bytes(data[13..17].try_into().ok()?),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feedback_roundtrip() {
+        let fb = Feedback {
+            auto: true,
+            loss_permille: 42,
+            incomplete_permille: 17,
+            jitter_ms: 33.3,
+            fps: 59.9,
+            recv_kbps: 18_500,
+        };
+        let decoded = Feedback::decode(&fb.encode()).unwrap();
+        assert!(decoded.auto);
+        assert_eq!(decoded.loss_permille, 42);
+        assert_eq!(decoded.incomplete_permille, 17);
+        assert!((decoded.jitter_ms - 33.3).abs() < 0.1);
+        assert!((decoded.fps - 59.9).abs() < 0.1);
+        assert_eq!(decoded.recv_kbps, 18_500);
+        assert!(Feedback::decode(b"fenkvm hello").is_none());
+    }
+}

@@ -121,8 +121,8 @@ pub fn status_lines() -> Vec<String> {
     let cfg = Config::load();
     let mut lines = vec![
         format!("role: {}   via: {}   host: {}", cfg.role, cfg.connect_via, cfg.connect_addr()),
-        format!("video: {} Mbps qp{} {}fps vsync={} fullscreen={}",
-            cfg.bitrate_mbps, cfg.qp, cfg.fps, cfg.vsync, cfg.fullscreen),
+        format!("video: auto_bitrate={} {} Mbps qp{} {}fps vsync={} fullscreen={}",
+            cfg.auto_bitrate, cfg.bitrate_mbps, cfg.qp, cfg.fps, cfg.vsync, cfg.fullscreen),
         format!("display: {} ({})   audio: {} -> {} @ {} kbps   mic: {}",
             cfg.display_behavior, cfg.physical_output,
             cfg.audio_enabled, cfg.audio_output, cfg.audio_bitrate_kbps,

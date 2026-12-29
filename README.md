@@ -101,4 +101,6 @@ fenkvm connect <ip>     # explicit host still works
 Config underneath (`~/.config/fenkvm/config.toml`), TUI edits it.
 Defaults are the proven daily driver: LAN host, 25 Mbps qp18 60fps,
 vsync off, fullscreen, physical panel disabled while connected,
-audio on, trackpad+keyboard on.
+audio on, trackpad+keyboard on. `auto_bitrate = true` (TUI toggle)
+adapts encoder bitrate to client-reported loss/jitter — drop fast,
+recover slow, fixed bitrate locked while on; either side can enable.

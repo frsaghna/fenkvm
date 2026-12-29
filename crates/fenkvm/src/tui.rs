@@ -45,6 +45,7 @@ const FIELDS: &[Field] = &[
     Field { label: "Connect" },
     Field { label: "Role" },
     Field { label: "Connect via" },
+    Field { label: "Auto bitrate" },
     Field { label: "Bitrate Mbps" },
     Field { label: "QP" },
     Field { label: "FPS" },
@@ -66,20 +67,25 @@ fn value(cfg: &Config, idx: usize) -> String {
         0 => format!("-> {} (Enter)", cfg.connect_addr()),
         1 => cfg.role.clone(),
         2 => cfg.connect_via.clone(),
-        3 => cfg.bitrate_mbps.to_string(),
-        4 => cfg.qp.to_string(),
-        5 => cfg.fps.to_string(),
-        6 => cfg.vsync.to_string(),
-        7 => cfg.fullscreen.to_string(),
-        8 => cfg.display_behavior.clone(),
-        9 => cfg.audio_enabled.to_string(),
-        10 => cfg.audio_output.clone(),
-        11 => cfg.audio_bitrate_kbps.to_string(),
-        12 => cfg.audio_input_enabled.to_string(),
-        13 => cfg.input_trackpad.to_string(),
-        14 => cfg.input_keyboard.to_string(),
-        15 => cfg.input_mouse.to_string(),
-        16 => cfg.autostart.to_string(),
+        3 => cfg.auto_bitrate.to_string(),
+        4 => if cfg.auto_bitrate {
+            format!("{} (locked)", cfg.bitrate_mbps)
+        } else {
+            cfg.bitrate_mbps.to_string()
+        },
+        5 => cfg.qp.to_string(),
+        6 => cfg.fps.to_string(),
+        7 => cfg.vsync.to_string(),
+        8 => cfg.fullscreen.to_string(),
+        9 => cfg.display_behavior.clone(),
+        10 => cfg.audio_enabled.to_string(),
+        11 => cfg.audio_output.clone(),
+        12 => cfg.audio_bitrate_kbps.to_string(),
+        13 => cfg.audio_input_enabled.to_string(),
+        14 => cfg.input_trackpad.to_string(),
+        15 => cfg.input_keyboard.to_string(),
+        16 => cfg.input_mouse.to_string(),
+        17 => cfg.autostart.to_string(),
         _ => String::new(),
     }
 }
@@ -94,23 +100,27 @@ fn adjust(cfg: &mut Config, idx: usize, dir: i32, sinks: &[String]) {
     match idx {
         1 => cfg.role = cycle(&cfg.role, &["client", "host"], dir),
         2 => cfg.connect_via = cycle(&cfg.connect_via, &["lan", "tailscale"], dir),
-        3 => cfg.bitrate_mbps = (cfg.bitrate_mbps as i32 + dir * 5).clamp(5, 80) as u32,
-        4 => cfg.qp = (cfg.qp as i32 + dir).clamp(10, 35) as u32,
-        5 => cfg.fps = if dir > 0 { 60 } else { 30 },
-        6 => cfg.vsync = !cfg.vsync,
-        7 => cfg.fullscreen = !cfg.fullscreen,
-        8 => cfg.display_behavior = cycle(&cfg.display_behavior, &["disable", "dpms", "none"], dir),
-        9 => cfg.audio_enabled = !cfg.audio_enabled,
-        10 => {
+        3 => cfg.auto_bitrate = !cfg.auto_bitrate,
+        // Fixed bitrate is locked while auto bitrate is on.
+        4 => if !cfg.auto_bitrate {
+            cfg.bitrate_mbps = (cfg.bitrate_mbps as i32 + dir * 5).clamp(5, 80) as u32
+        },
+        5 => cfg.qp = (cfg.qp as i32 + dir).clamp(10, 35) as u32,
+        6 => cfg.fps = if dir > 0 { 60 } else { 30 },
+        7 => cfg.vsync = !cfg.vsync,
+        8 => cfg.fullscreen = !cfg.fullscreen,
+        9 => cfg.display_behavior = cycle(&cfg.display_behavior, &["disable", "dpms", "none"], dir),
+        10 => cfg.audio_enabled = !cfg.audio_enabled,
+        11 => {
             let opts: Vec<&str> = sinks.iter().map(String::as_str).collect();
             cfg.audio_output = cycle(&cfg.audio_output, &opts, dir);
         }
-        11 => cfg.audio_bitrate_kbps = (cfg.audio_bitrate_kbps as i32 + dir * 32).clamp(32, 256) as u32,
-        12 => cfg.audio_input_enabled = !cfg.audio_input_enabled,
-        13 => cfg.input_trackpad = !cfg.input_trackpad,
-        14 => cfg.input_keyboard = !cfg.input_keyboard,
-        15 => cfg.input_mouse = !cfg.input_mouse,
-        16 => cfg.autostart = !cfg.autostart,
+        12 => cfg.audio_bitrate_kbps = (cfg.audio_bitrate_kbps as i32 + dir * 32).clamp(32, 256) as u32,
+        13 => cfg.audio_input_enabled = !cfg.audio_input_enabled,
+        14 => cfg.input_trackpad = !cfg.input_trackpad,
+        15 => cfg.input_keyboard = !cfg.input_keyboard,
+        16 => cfg.input_mouse = !cfg.input_mouse,
+        17 => cfg.autostart = !cfg.autostart,
         _ => {}
     }
 }
@@ -150,7 +160,10 @@ pub fn run() -> io::Result<TuiExit> {
             frame.render_widget(status_widget, chunks[1]);
             let items: Vec<ListItem> = FIELDS.iter().enumerate().map(|(i, f)| {
                 let marker = if i == selected { "> " } else { "  " };
-                let style = if i == selected {
+                let style = if i == 4 && cfg.auto_bitrate {
+                    // Locked while auto bitrate is on.
+                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::DIM)
+                } else if i == selected {
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
@@ -165,19 +178,21 @@ pub fn run() -> io::Result<TuiExit> {
                 0 => "Enter connects to host, both shifts release",
                 1 => "host streams, client connects and grabs input",
                 2 => "lan direct home, tailscale anywhere",
-                3 => "video bitrate cap, higher sharper, more bandwidth",
-                4 => "qp quantization, lower sharper bigger, higher blurrier smaller",
-                5 => "capture frame rate, 60 native feel",
-                6 => "vsync smoother, adds up to one frame delay",
-                7 => "client window fullscreen on open",
-                8 => "disable physical monitor, dpms off, or leave it",
-                9 => "host audio to client speakers",
-                10 => "client audio output device",
-                11 => "opus audio bitrate, 128 plenty",
-                12 => "mic to host as fenkvm-mic source, off by default, headphones avoid echo",
-                13 => "raw trackpad stream, gestures native",
-                14 => "raw keyboard stream, Fn keys included",
-                15 => "relative mouse stream if a mouse is plugged in",
+                3 => "auto bitrate adapts to loss/jitter, drop fast recover slow, fixed bitrate locked",
+                4 if cfg.auto_bitrate => "locked while auto bitrate on, turn auto off to adjust fixed bitrate",
+                4 => "video bitrate cap, higher sharper, more bandwidth",
+                5 => "qp quantization, lower sharper bigger, higher blurrier smaller",
+                6 => "capture frame rate, 60 native feel",
+                7 => "vsync smoother, adds up to one frame delay",
+                8 => "fullscreen client window on open",
+                9 => "disable physical monitor, dpms off, or leave it",
+                10 => "host audio to client speakers",
+                11 => "client audio output device",
+                12 => "opus audio bitrate, 128 plenty",
+                13 => "mic to host as fenkvm-mic source, off by default, headphones avoid echo",
+                14 => "raw trackpad stream, gestures native",
+                15 => "raw keyboard stream, Fn keys included",
+                16 => "relative mouse stream if a mouse is plugged in",
                 _ => "host services start with graphical session",
             };
             let help = Paragraph::new(format!(

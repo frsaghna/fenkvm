@@ -180,7 +180,7 @@ fn main() {
             Some(h) => video_host(h),
             None => usage(),
         },
-        Some("video-client") => video_client(),
+        Some("video-client") => video_client(None),
         Some("setup") => setup::setup(&args[2..]),
         Some("tui") => match tui::run() {
             Ok(tui::TuiExit::Connect) => connect(config::Config::load().connect_addr()),
@@ -368,6 +368,37 @@ extern "C" fn on_terminate(_sig: libc::c_int) {
     TERMINATE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// QP paired with an auto-bitrate step: lower bitrate needs a
+/// higher QP or rate control fights itself and text smears anyway.
+fn auto_qp(bitrate_kbps: u32) -> u32 {
+    let mbps = bitrate_kbps as f32 / 1000.0;
+    (18.0 + (20.0 - mbps).max(0.0) * 0.6).round().clamp(18.0, 30.0) as u32
+}
+
+/// Auto-bitrate AIMD step: drop fast on loss/jitter/fps collapse,
+/// recover +25% only after 8 clean seconds. Returns the factor to
+/// apply (if any) and the updated clean streak.
+fn auto_factor(loss: f32, jitter_ms: f32, fps_ratio: f32,
+               clean_streak: u32, current_kbps: u32, max_kbps: u32)
+               -> (Option<f32>, u32) {
+    if loss >= 0.10 || jitter_ms >= 120.0 || fps_ratio < 0.4 {
+        (Some(0.55), 0)
+    } else if loss >= 0.04 || jitter_ms >= 60.0 || fps_ratio < 0.65 {
+        (Some(0.75), 0)
+    } else if loss >= 0.02 || jitter_ms >= 30.0 {
+        (Some(0.90), 0)
+    } else if loss < 0.005 && jitter_ms < 15.0 && fps_ratio > 0.9 {
+        let streak = clean_streak + 1;
+        if streak >= 8 && current_kbps < max_kbps {
+            (Some(1.25), 0)
+        } else {
+            (None, streak)
+        }
+    } else {
+        (None, 0)
+    }
+}
+
 fn video_host(addr: &str) -> std::io::Result<()> {
     if addr != "auto" {
         let cfg = config::Config::load();
@@ -408,10 +439,20 @@ fn video_host(addr: &str) -> std::io::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let watchdog_stop = stop.clone();
+    // Auto bitrate shared state: watchdog decides from client
+    // feedback, streaming loop restarts the encoder at the new rate.
+    let restart_capture = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bitrate_kbps = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(25_000));
+    let auto_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog_restart = restart_capture.clone();
+    let watchdog_bitrate = bitrate_kbps.clone();
+    let watchdog_auto = auto_active.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 64];
         let mut last: Option<std::time::Instant> = None;
         let mut session = false;
+        let mut last_change: Option<std::time::Instant> = None;
+        let mut clean_streak: u32 = 0;
         loop {
             if TERMINATE.load(std::sync::atomic::Ordering::SeqCst) {
                 watchdog_stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -421,7 +462,7 @@ fn video_host(addr: &str) -> std::io::Result<()> {
                 std::process::exit(0);
             }
             match sock.recv_from(&mut buf) {
-                Ok((_, from)) => {
+                Ok((n, from)) => {
                     last = Some(std::time::Instant::now());
                     if !session {
                         let cfg = config::Config::load();
@@ -447,9 +488,65 @@ fn video_host(addr: &str) -> std::io::Result<()> {
                             _ => {}
                         }
                         session = true;
+                        watchdog_bitrate.store(cfg.bitrate_mbps * 1000,
+                            std::sync::atomic::Ordering::SeqCst);
+                        watchdog_auto.store(cfg.auto_bitrate,
+                            std::sync::atomic::Ordering::SeqCst);
+                        last_change = None;
+                        clean_streak = 0;
                         watchdog_stop.store(false, std::sync::atomic::Ordering::SeqCst);
                         println!("fenkvm video host panel off");
                         let _ = tx.send(from.ip().to_string());
+                    } else if let Some(fb) = fenkvm_proto::Feedback::decode(&buf[..n]) {
+                        // Auto bitrate AIMD: drop fast on loss/jitter,
+                        // recover slow after a clean streak. Either
+                        // side's config can enable it; feedback always
+                        // arrives so toggling works live.
+                        let cfg = config::Config::load();
+                        let effective_auto = fb.auto || cfg.auto_bitrate;
+                        let was_auto = watchdog_auto.swap(effective_auto,
+                            std::sync::atomic::Ordering::SeqCst);
+                        let max_kbps = (cfg.bitrate_mbps * 1000).max(2_000);
+                        let current = watchdog_bitrate.load(
+                            std::sync::atomic::Ordering::SeqCst);
+                        if !effective_auto {
+                            clean_streak = 0;
+                            if was_auto && current != cfg.bitrate_mbps * 1000 {
+                                watchdog_bitrate.store(cfg.bitrate_mbps * 1000,
+                                    std::sync::atomic::Ordering::SeqCst);
+                                watchdog_restart.store(true,
+                                    std::sync::atomic::Ordering::SeqCst);
+                                println!("fenkvm auto bitrate off, back to {} Mbps",
+                                    cfg.bitrate_mbps);
+                            }
+                            continue;
+                        }
+                        let loss = fb.loss_permille.max(fb.incomplete_permille) as f32 / 1000.0;
+                        let fps_ratio = if cfg.fps > 0 { fb.fps / cfg.fps as f32 } else { 1.0 };
+                        let (factor, streak) = auto_factor(
+                            loss, fb.jitter_ms, fps_ratio,
+                            clean_streak, current, max_kbps);
+                        clean_streak = streak;
+                        if let Some(factor) = factor {
+                            let target = ((current as f32 * factor) as u32)
+                                .clamp(2_000, max_kbps);
+                            let cooldown = if factor < 1.0 { 3 } else { 8 };
+                            let cooled = last_change.map_or(true,
+                                |t| t.elapsed().as_secs() >= cooldown);
+                            let big_enough = target.abs_diff(current)
+                                >= (current / 10).max(500);
+                            if cooled && big_enough && target != current {
+                                watchdog_bitrate.store(target,
+                                    std::sync::atomic::Ordering::SeqCst);
+                                watchdog_restart.store(true,
+                                    std::sync::atomic::Ordering::SeqCst);
+                                last_change = Some(std::time::Instant::now());
+                                println!("fenkvm auto bitrate {:.1} -> {:.1} Mbps \
+                                    (loss {:.1}% jitter {:.0}ms fps {:.0})",
+                                    current as f32 / 1000.0, target as f32 / 1000.0,
+                                    loss * 100.0, fb.jitter_ms, fb.fps);
+                            }
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
@@ -467,6 +564,7 @@ fn video_host(addr: &str) -> std::io::Result<()> {
             }
         }
     });
+    let mut frame_id: u32 = 0;
     loop {
         let ip = match rx.recv() {
             Ok(ip) => ip,
@@ -481,14 +579,32 @@ fn video_host(addr: &str) -> std::io::Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 continue;
             }
-            println!("fenkvm video host -> {ip}:{}", fenkvm_proto::VIDEO_PORT);
-            match fenkvm_video::Host::start_with(&cfg.headless_output, cfg.bitrate_mbps, cfg.qp, cfg.fps) {
+            restart_capture.store(false, std::sync::atomic::Ordering::SeqCst);
+            let auto = auto_active.load(std::sync::atomic::Ordering::SeqCst);
+            let kbps = if auto {
+                bitrate_kbps.load(std::sync::atomic::Ordering::SeqCst)
+            } else {
+                cfg.bitrate_mbps * 1000
+            };
+            let qp = if auto { auto_qp(kbps) } else { cfg.qp };
+            println!("fenkvm video host -> {ip}:{} ({:.1} Mbps qp{qp} auto={auto})",
+                fenkvm_proto::VIDEO_PORT, kbps as f32 / 1000.0);
+            match fenkvm_video::Host::start_with_kbps(
+                &cfg.headless_output, kbps, qp, cfg.fps, frame_id) {
                 Ok(mut host) => {
-                    if let Err(e) = host.run_with_stop(&ip, fenkvm_proto::VIDEO_PORT, &stop) {
+                    if let Err(e) = host.run_with_stop(
+                        &ip, fenkvm_proto::VIDEO_PORT, &stop, &restart_capture) {
                         eprintln!("fenkvm video host stream ended: {e}");
                     }
+                    frame_id = host.frame_id();
                 }
                 Err(e) => eprintln!("fenkvm video host capture start failed: {e}"),
+            }
+            if restart_capture.load(std::sync::atomic::Ordering::SeqCst)
+                && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                // Encoder restart at the new auto-bitrate rate; brief
+                // freeze, fresh SPS/IDR, frame_id continues.
+                continue;
             }
             if !stop.load(std::sync::atomic::Ordering::SeqCst) {
                 eprintln!("fenkvm video host capture died mid-session, restarting");
@@ -498,7 +614,7 @@ fn video_host(addr: &str) -> std::io::Result<()> {
     }
 }
 
-fn video_client() -> std::io::Result<()> {
+fn video_client(host: Option<String>) -> std::io::Result<()> {
     use ffmpeg_next::sys::*;
     use std::ffi::CString;
     unsafe { ffmpeg_next::sys::av_log_set_level(ffmpeg_next::sys::AV_LOG_QUIET) };
@@ -509,10 +625,63 @@ fn video_client() -> std::io::Result<()> {
             Ok(r) => r,
             Err(e) => { eprintln!("bind: {e}"); return; }
         };
+        // Auto-bitrate feedback: diff receiver stats every second
+        // and report loss/incomplete/jitter to the host hello port.
+        // Always sent; host decides from either side's config.
+        let feedback_sock = UdpSocket::bind("0.0.0.0:0").ok();
+        let auto = config::Config::load().auto_bitrate;
+        let mut prev = receiver.stats();
+        let mut prev_at = std::time::Instant::now();
+        let mut empty_streak: u32 = 0;
         loop {
             match receiver.next_frame() {
                 Ok(frame) => { let _ = tx.send(frame); }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(_) => return,
+            }
+            if prev_at.elapsed() >= std::time::Duration::from_secs(1) {
+                if let (Some(sock), Some(host)) = (&feedback_sock, &host) {
+                    let now = std::time::Instant::now();
+                    let secs = now.duration_since(prev_at).as_secs_f32();
+                    let cur = receiver.stats();
+                    let completed = cur.completed - prev.completed;
+                    let dropped = cur.dropped - prev.dropped;
+                    let expected = if cur.highest_seen >= prev.highest_seen {
+                        (cur.highest_seen - prev.highest_seen) as u64
+                    } else {
+                        completed + dropped
+                    };
+                    let (loss, incomplete) = if expected > 0 {
+                        empty_streak = 0;
+                        (((expected.saturating_sub(completed)) * 1000 / expected).min(1000) as u16,
+                         (dropped * 1000 / expected).min(1000) as u16)
+                    } else if cur.completed > 0 {
+                        // Stream started then stalled: report heavy
+                        // loss only after 2 empty seconds so an
+                        // encoder restart freeze does not spiral.
+                        empty_streak += 1;
+                        if empty_streak >= 2 { (500, 500) } else { (0, 0) }
+                    } else {
+                        (0, 0)
+                    };
+                    let fb = fenkvm_proto::Feedback {
+                        auto,
+                        loss_permille: loss,
+                        incomplete_permille: incomplete,
+                        jitter_ms: cur.jitter_ms,
+                        fps: completed as f32 / secs,
+                        recv_kbps: ((cur.bytes - prev.bytes) as f32 * 8.0
+                            / secs / 1000.0) as u32,
+                    };
+                    let _ = sock.send_to(&fb.encode(),
+                        (host.as_str(), fenkvm_proto::VIDEO_PORT + 1));
+                    prev = cur;
+                    prev_at = now;
+                } else {
+                    prev = receiver.stats();
+                    prev_at = std::time::Instant::now();
+                }
             }
         }
     });
@@ -668,8 +837,8 @@ unsafe extern "C" fn get_vaapi_format(
 
 fn connect(host: &str) -> std::io::Result<()> {
     let cfg = config::Config::load();
-    println!("fenkvm connect {host} (audio={} mic={} trackpad={} keyboard={} mouse={})",
-        cfg.audio_enabled, cfg.audio_input_enabled,
+    println!("fenkvm connect {host} (auto_bitrate={} audio={} mic={} trackpad={} keyboard={} mouse={})",
+        cfg.auto_bitrate, cfg.audio_enabled, cfg.audio_input_enabled,
         cfg.input_trackpad, cfg.input_keyboard, cfg.input_mouse);
     let hello = UdpSocket::bind("0.0.0.0:0")?;
     hello.send_to(b"fenkvm hello", (host, fenkvm_proto::VIDEO_PORT + 1))?;
@@ -710,11 +879,39 @@ fn connect(host: &str) -> std::io::Result<()> {
     }
     let host = host.to_string();
     let (use_tp, use_kb, use_mouse) = (cfg.input_trackpad, cfg.input_keyboard, cfg.input_mouse);
+    let video_host = host.clone();
     std::thread::spawn(move || {
         if let Err(e) = client_opts(&host, use_tp, use_kb, use_mouse) {
             eprintln!("input client: {e}");
         }
         std::process::exit(0);
     });
-    video_client()
+    video_client(Some(video_host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{auto_factor, auto_qp};
+
+    #[test]
+    fn auto_bitrate_aimd() {
+        // Severe loss drops fast, moderate/mild step down.
+        assert_eq!(auto_factor(0.15, 5.0, 1.0, 3, 25_000, 25_000), (Some(0.55), 0));
+        assert_eq!(auto_factor(0.05, 5.0, 1.0, 0, 25_000, 25_000).0, Some(0.75));
+        assert_eq!(auto_factor(0.01, 45.0, 1.0, 0, 25_000, 25_000).0, Some(0.90));
+        assert_eq!(auto_factor(0.0, 5.0, 0.3, 0, 25_000, 25_000).0, Some(0.55));
+        // Clean seconds accumulate; recovery only on the 8th.
+        assert_eq!(auto_factor(0.0, 5.0, 1.0, 0, 10_000, 25_000), (None, 1));
+        assert_eq!(auto_factor(0.0, 5.0, 1.0, 7, 10_000, 25_000), (Some(1.25), 0));
+        // No recovery past the ceiling; dirty second resets streak.
+        assert_eq!(auto_factor(0.0, 5.0, 1.0, 7, 25_000, 25_000), (None, 8));
+        assert_eq!(auto_factor(0.01, 20.0, 1.0, 5, 10_000, 25_000), (None, 0));
+    }
+
+    #[test]
+    fn auto_qp_scales_with_bitrate() {
+        assert_eq!(auto_qp(25_000), 18);
+        assert_eq!(auto_qp(10_000), 24);
+        assert_eq!(auto_qp(2_000), 29);
+    }
 }

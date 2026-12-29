@@ -11,7 +11,8 @@ pub struct Config {
     pub host_lan: String,
     pub host_tailscale: String,
     pub connect_via: String,     // "lan" | "tailscale"
-    pub bitrate_mbps: u32,
+    pub auto_bitrate: bool,      // adapt to loss/jitter; fixed bitrate locked in TUI
+    pub bitrate_mbps: u32,       // fixed bitrate; auto ceiling/start when auto on
     pub qp: u32,
     pub fps: u32,
     pub vsync: bool,
@@ -36,6 +37,7 @@ impl Default for Config {
             host_lan: "192.168.1.38".into(),
             host_tailscale: "100.120.82.52".into(),
             connect_via: "lan".into(),
+            auto_bitrate: false,
             bitrate_mbps: 25,
             qp: 18,
             fps: 60,
@@ -87,6 +89,7 @@ impl Config {
                 "host_lan" => self.host_lan = value.into(),
                 "host_tailscale" => self.host_tailscale = value.into(),
                 "connect_via" => self.connect_via = value.into(),
+                "auto_bitrate" => self.auto_bitrate = value == "true",
                 "bitrate_mbps" => self.bitrate_mbps = value.parse().unwrap_or(self.bitrate_mbps),
                 "qp" => self.qp = value.parse().unwrap_or(self.qp),
                 "fps" => self.fps = value.parse().unwrap_or(self.fps),
@@ -130,6 +133,7 @@ host_tailscale = \"{host_tailscale}\"\n\
 connect_via = \"{connect_via}\"        # lan | tailscale\n\
 \n\
 [video]\n\
+auto_bitrate = {auto_bitrate}        # true adapts to loss/jitter, fixed bitrate locked\n\
 bitrate_mbps = {bitrate}\n\
 qp = {qp}\n\
 fps = {fps}\n\
@@ -152,7 +156,7 @@ input_mouse = {mouse}\n",
             role = self.role, autostart = self.autostart,
             host_lan = self.host_lan, host_tailscale = self.host_tailscale,
             connect_via = self.connect_via,
-            bitrate = self.bitrate_mbps, qp = self.qp, fps = self.fps,
+            auto_bitrate = self.auto_bitrate, bitrate = self.bitrate_mbps, qp = self.qp, fps = self.fps,
             vsync = self.vsync, fullscreen = self.fullscreen,
             display = self.display_behavior,
             physical = self.physical_output, headless = self.headless_output,
