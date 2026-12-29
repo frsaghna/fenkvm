@@ -7,6 +7,11 @@
 //! through kimlaptop). Client re-sends hello every 2 s as a
 //! heartbeat; after 6 s of silence the host restores the previous
 //! default sink, moves inputs back and unloads the null sink.
+//! Output is exclusive: if the user changes the host default
+//! sink mid-session (e.g. picks the physical speaker in the
+//! bar), that choice wins — inputs move there and the client
+//! stream stops, so audio never plays on both machines.
+//! Picking `fenkvm-audio` as default again resumes streaming.
 //! Capture is `pw-record --raw` on `fenkvm-audio.monitor`,
 //! encodes 10 ms stereo frames (480 samples @ 48 kHz) with libopus
 //! restricted-lowdelay at 128 kbps, one UDP datagram per frame:
@@ -213,6 +218,13 @@ fn capture_encode(addr: &str, port: u16, channels: i32, bitrate_kbps: u32,
                 }
             }
             stdout.read_exact(&mut pcm)?;
+            // Re-check after a possibly blocking read: a stopped
+            // stream must not emit one stray packet on wake.
+            if let Some((generation, my_gen)) = &generation {
+                if generation.load(Ordering::Relaxed) != *my_gen {
+                    return Ok(());
+                }
+            }
             let samples: Vec<i16> = pcm
                 .chunks_exact(2)
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
@@ -239,11 +251,26 @@ struct Session {
     ip: String,
     last_hello: Instant,
     routed: RoutedSink,
+    /// True while the user has picked a host sink (bar) as
+    /// default: audio plays there only, client stream stopped.
+    local_output: bool,
+}
+
+fn spawn_stream(ip: String, audio_port: u16, generation: Arc<AtomicU64>,
+                bitrate_kbps: u32) {
+    let my_gen = generation.fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
+        if let Err(e) = host_stream_bitrate(&ip, audio_port, generation, my_gen, bitrate_kbps) {
+            eprintln!("fenkvm audio host stream: {e}");
+        }
+    });
 }
 
 /// Audio host: hello starts a session (route to null sink +
 /// capture); repeated hellos from the same client are heartbeats.
-/// Watchdog restores the previous sink after HEARTBEAT_TIMEOUT.
+/// Watchdog restores the previous sink after HEARTBEAT_TIMEOUT
+/// and keeps output exclusive if the user changes the host
+/// default sink mid-session.
 pub fn host_auto(hello_port: u16, audio_port: u16) -> io::Result<()> {
     host_auto_bitrate(hello_port, audio_port, 128)
 }
@@ -254,12 +281,13 @@ pub fn host_auto_bitrate(hello_port: u16, audio_port: u16, bitrate_kbps: u32) ->
     let generation = Arc::new(AtomicU64::new(0));
     let session: Arc<Mutex<Option<Session>>> = Arc::new(Mutex::new(None));
 
-    // Watchdog: client gone (release/crash) -> stop stream, restore.
+    // Watchdog: client gone (release/crash) -> stop stream,
+    // restore. Default-sink change -> exclusive output switch.
     {
         let generation = generation.clone();
         let session = session.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(500));
             let expired = {
                 let mut guard = session.lock().unwrap();
                 match guard.as_ref() {
@@ -270,6 +298,46 @@ pub fn host_auto_bitrate(hello_port: u16, audio_port: u16, bitrate_kbps: u32) ->
             if let Some(s) = expired {
                 generation.fetch_add(1, Ordering::Relaxed);
                 restore_sink(s.routed);
+                continue;
+            }
+            // Snapshot, then check the live default sink.
+            let snap = {
+                let guard = session.lock().unwrap();
+                guard.as_ref().map(|s| (s.ip.clone(), s.local_output, s.routed.previous.clone()))
+            };
+            let Some((ip, local, previous)) = snap else { continue };
+            let Ok(default) = pactl(&["get-default-sink"]) else { continue };
+            if !local && default != NULL_SINK {
+                // User picked a host sink in the bar: respect it.
+                // Move every input there and stop the client
+                // stream so only that sink plays.
+                let mut guard = session.lock().unwrap();
+                if let Some(s) = guard.as_mut() {
+                    if s.ip == ip && !s.local_output {
+                        s.local_output = true;
+                        s.routed.previous = default.clone();
+                        generation.fetch_add(1, Ordering::Relaxed);
+                        move_sink_inputs(NULL_SINK, &default);
+                        println!("fenkvm audio host output -> {default} (host only, client muted)");
+                    }
+                }
+            } else if local && default == NULL_SINK {
+                // User picked fenkvm-audio again: resume client.
+                let resume = {
+                    let mut guard = session.lock().unwrap();
+                    match guard.as_mut() {
+                        Some(s) if s.ip == ip && s.local_output => {
+                            s.local_output = false;
+                            move_sink_inputs(&previous, NULL_SINK);
+                            println!("fenkvm audio host output -> {NULL_SINK} (client only, host silent)");
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if resume {
+                    spawn_stream(ip, audio_port, generation.clone(), bitrate_kbps);
+                }
             }
         });
     }
@@ -300,15 +368,10 @@ pub fn host_auto_bitrate(hello_port: u16, audio_port: u16, bitrate_kbps: u32) ->
             ip: ip.clone(),
             last_hello: Instant::now(),
             routed,
+            local_output: false,
         });
         drop(guard);
-        let my_gen = generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let gen = generation.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = host_stream_bitrate(&ip, audio_port, gen, my_gen, bitrate_kbps) {
-                eprintln!("fenkvm audio host stream: {e}");
-            }
-        });
+        spawn_stream(ip, audio_port, generation.clone(), bitrate_kbps);
     }
 }
 
