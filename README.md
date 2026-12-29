@@ -90,8 +90,8 @@ Run it on both machines — once as `host`, once as `client`.
 ```bash
 fenkvm setup            # detect host/client, write ~/.config/fenkvm/config.toml,
                         # install autostart user services on host, firewall hints
-fenkvm tui              # dashboard: status, connect, audio output, input toggles,
-                        # bitrate/qp/fps, vsync, fullscreen, display behavior
+fenkvm tui              # role-aware dashboard: host shows encoder/display/autostart,
+                        # client shows connect/presentation/audio/input; auto on both
 fenkvm status           # config + service status
 fenkvm config           # print config
 fenkvm connect          # uses config (lan/tailscale, audio/input toggles)
