@@ -332,6 +332,59 @@ fn workspace_rules(monitor: &str) {
     hypr_eval(&lua);
 }
 
+
+/// Existing numbered workspaces 1-9 and which monitor each is on,
+/// parsed from `hyprctl workspaces` text (no serde in this crate).
+fn parse_workspaces(out: &str) -> Vec<(i32, String)> {
+    out.lines().filter_map(|l| {
+        let rest = l.strip_prefix("workspace ")?;
+        let (id, rest) = rest.split_once(' ')?;
+        let id: i32 = id.parse().ok()?;
+        if !(1..=9).contains(&id) { return None; }
+        let monitor = rest.split(" on monitor ").nth(1)?
+            .trim().trim_end_matches(':').to_string();
+        Some((id, monitor))
+    }).collect()
+}
+
+fn existing_workspaces() -> Vec<(i32, String)> {
+    hyprctl(&["workspaces"]).map(|o| parse_workspaces(&o)).unwrap_or_default()
+}
+
+fn active_workspace() -> Option<i32> {
+    let out = hyprctl(&["activeworkspace"])?;
+    parse_workspaces(&out).first().map(|(id, _)| *id)
+}
+
+/// Move existing workspaces 1-9 from `from` to `to` and put focus
+/// on `to` showing the previously active workspace. Rules alone
+/// only affect future workspaces; existing ones (and focus, and
+/// shell surfaces anchored to the focused monitor) stay behind,
+/// which left the quickshell launcher opening on the invisible
+/// headless output after release.
+fn transfer_workspaces(from: &str, to: &str) {
+    let active = active_workspace();
+    workspace_rules(to);
+    // Move inactive first, active last, so focus lands naturally.
+    let mut ids: Vec<i32> = existing_workspaces().into_iter()
+        .filter(|(_, m)| m == from).map(|(id, _)| id).collect();
+    ids.sort_by_key(|id| Some(*id) == active);
+    for id in &ids {
+        let lua = format!(
+            "hl.dispatch(hl.dsp.workspace.move({{workspace=\"{id}\", monitor=\"{to}\"}}))");
+        hypr_eval(&lua);
+    }
+    if !ids.is_empty() {
+        println!("fenkvm video host moved workspaces {ids:?} {from} -> {to}");
+    }
+    let focus = format!("hl.dispatch(hl.dsp.focus({{monitor=\"{to}\"}}))");
+    hypr_eval(&focus);
+    if let Some(id) = active.filter(|id| (1..=9).contains(id)) {
+        let lua = format!("hl.dispatch(hl.dsp.focus({{workspace=\"{id}\"}}))");
+        hypr_eval(&lua);
+    }
+}
+
 fn dpms(action: &str, monitor: &str) {
     let lua = format!("hl.dsp.dpms({{ action = \"{action}\", monitor = \"{monitor}\" }})");
     hyprctl(&["dispatch", &lua]);
@@ -352,7 +405,7 @@ fn restore_physical(cfg: &config::Config) {
         }
         dpms("on", &cfg.physical_output);
         if wait_monitor(&cfg.physical_output, true, 4) {
-            workspace_rules(&cfg.physical_output);
+            transfer_workspaces(&cfg.headless_output, &cfg.physical_output);
             println!("fenkvm video host panel on (verified)");
             return;
         }
@@ -473,9 +526,7 @@ fn video_host(addr: &str) -> std::io::Result<()> {
                             eprintln!("fenkvm video host hello ignored: no capture target, panel untouched");
                             continue;
                         }
-                        workspace_rules(&cfg.headless_output);
-                        let focus = format!("hl.dispatch(hl.dsp.focus({{monitor=\"{}\"}}))", cfg.headless_output);
-                        hypr_eval(&focus);
+                        transfer_workspaces(&cfg.physical_output, &cfg.headless_output);
                         match cfg.display_behavior.as_str() {
                             "disable" => {
                                 let lua = format!("hl.monitor({{output=\"{}\", disabled=true}})", cfg.physical_output);
@@ -891,7 +942,7 @@ fn connect(host: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_factor, auto_qp};
+    use super::{auto_factor, auto_qp, parse_workspaces};
 
     #[test]
     fn auto_bitrate_aimd() {
@@ -906,6 +957,13 @@ mod tests {
         // No recovery past the ceiling; dirty second resets streak.
         assert_eq!(auto_factor(0.0, 5.0, 1.0, 7, 25_000, 25_000), (None, 8));
         assert_eq!(auto_factor(0.01, 20.0, 1.0, 5, 10_000, 25_000), (None, 0));
+    }
+
+    #[test]
+    fn parse_existing_workspaces() {
+        let out = "workspace 2 (2) on monitor FENKVM1080:\n\twindows: 1\n\nworkspace 1 (1) on monitor HDMI-A-1:\n\twindows: 1\nworkspace 10 (10) on monitor HDMI-A-1:\nworkspace -99 (special:scratchpad) on monitor HDMI-A-1:\n";
+        assert_eq!(parse_workspaces(out), vec![
+            (2, "FENKVM1080".to_string()), (1, "HDMI-A-1".to_string())]);
     }
 
     #[test]
